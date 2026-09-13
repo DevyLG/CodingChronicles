@@ -1,12 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
 
+datas = collect_data_files('customtkinter')
 
 a = Analysis(
     ['StellarGames.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=[],
+    datas=datas,
+    hiddenimports=['PIL', 'mss', 'cv2', 'numpy', 'keyboard', 'pydirectinput'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
