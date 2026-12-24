@@ -1,113 +1,80 @@
+import asyncio
+import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_allowed
+from cogs.utils import check_is_allowed, is_self_assignable, role_problem
 
-class AutoRolesCog(commands.GroupCog, name="autorole", description="Manage automatic role assignment on member join."):
+log = logging.getLogger("bot.autoroles")
+
+class AutoRolesCog(commands.GroupCog, name="autorole", description="Give new members roles automatically."):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="add", description="Adds a role to be automatically assigned to new members.")
-    @app_commands.describe(role="The role to automatically grant")
+    @app_commands.command(name="add", description="Gives a role to everyone who joins from now on.")
+    @app_commands.describe(role="The role new members should get")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def autorole_add(self, interaction: discord.Interaction, role: discord.Role):
-        guild_id = interaction.guild_id
-        
-        # Prevent adding @everyone or managed roles
-        if role.is_default() or role.managed:
-            await interaction.response.send_message(
-                "❌ You cannot add the default role or a bot-managed role to Auto-Roles.",
-                ephemeral=True
-            )
+        if problem := role_problem(interaction, role):
+            await interaction.response.send_message(problem, ephemeral=True)
             return
+        await self.bot.add_to("autoroles", interaction.guild_id, role.id)
+        await interaction.response.send_message(f"✅ New members will get {role.mention} when they join.", ephemeral=True)
 
-        # Save to database
-        await self.bot.db.async_add_autorole(guild_id, role.id)
-
-        # Update in-memory state
-        if guild_id not in self.bot.autoroles:
-            self.bot.autoroles[guild_id] = set()
-        self.bot.autoroles[guild_id].add(role.id)
-
-        await interaction.response.send_message(
-            f"✅ Added {role.mention} to Auto-Roles. New members will receive this role on join.",
-            ephemeral=True
-        )
-
-    @app_commands.command(name="remove", description="Removes a role from the automatic join assignment list.")
-    @app_commands.describe(role="The role to stop automatically granting")
+    @app_commands.command(name="remove", description="Stops giving a role to new members.")
+    @app_commands.describe(role="The role to stop giving out")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def autorole_remove(self, interaction: discord.Interaction, role: discord.Role):
-        guild_id = interaction.guild_id
+        if await self.bot.remove_from("autoroles", interaction.guild_id, role.id):
+            await interaction.response.send_message(f"✅ New members will no longer get {role.mention}.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"❌ {role.mention} isn't an auto-role.", ephemeral=True)
 
-        # Delete from database
-        await self.bot.db.async_remove_autorole(guild_id, role.id)
-
-        # Update in-memory state
-        if guild_id in self.bot.autoroles:
-            self.bot.autoroles[guild_id].discard(role.id)
-
-        await interaction.response.send_message(
-            f"✅ Removed {role.mention} from Auto-Roles.",
-            ephemeral=True
-        )
-
-    @app_commands.command(name="list", description="Lists all roles currently configured for auto-assignment.")
+    @app_commands.command(name="list", description="Shows which roles new members get.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def autorole_list(self, interaction: discord.Interaction):
-        guild_id = interaction.guild_id
-        role_ids = self.bot.autoroles.get(guild_id, set())
-
+        role_ids = self.bot.autoroles.get(interaction.guild_id)
         if not role_ids:
-            await interaction.response.send_message(
-                "ℹ️ No auto-assign roles are configured for this server.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("ℹ️ New members don't get any roles. Add one with `/autorole add`.", ephemeral=True)
             return
-
-        mentions = ", ".join(f"<@&{r_id}>" for r_id in role_ids)
-        
         embed = discord.Embed(
-            title="📋 Configured Auto-Roles",
-            description=f"New members will be granted these roles on join:\n\n{mentions}",
+            title="📋 Auto-Roles",
+            description="New members get:\n" + "\n".join(f"• <@&{role_id}>" for role_id in role_ids),
             color=discord.Color.blue()
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        """Listens for new member joins and automatically grants configured roles."""
         guild = member.guild
-        role_ids = self.bot.autoroles.get(guild.id, set())
-        if not role_ids:
+        if not self.bot.autoroles.get(guild.id):
             return
 
-        # Wait a brief moment to let other join processes (like Join Shield kicks) execute
+        # Give Join Shield a moment to kick the member first
         await asyncio.sleep(2)
-
-        # Check if the member is still in the server
         if not guild.get_member(member.id):
             return
 
-        roles_to_add = []
-        for r_id in role_ids:
-            role = guild.get_role(r_id)
-            if role:
-                roles_to_add.append(role)
-
-        if roles_to_add:
-            try:
-                await member.add_roles(*roles_to_add, reason="Auto-Roles on Join")
-            except discord.Forbidden:
-                print(f"❌ Auto-Roles: Lacks permissions to assign roles to {member} in {guild.name}")
-            except discord.HTTPException as e:
-                print(f"❌ Auto-Roles: Failed to add roles to {member}: {e}")
+        roles = []
+        for role_id in self.bot.autoroles.get(guild.id, ()):
+            role = guild.get_role(role_id)
+            if role and is_self_assignable(role):
+                roles.append(role)
+            elif role:
+                # The role may have gained staff permissions since it was configured
+                log.warning("Skipped auto-role %s in %s because it has staff permissions", role.name, guild.name)
+        if not roles:
+            return
+        try:
+            await member.add_roles(*roles, reason="Auto-role on join")
+        except discord.HTTPException as e:
+            log.warning("Could not give auto-roles to %s in %s: %s", member, guild.name, e)
 
 async def setup(bot):
     await bot.add_cog(AutoRolesCog(bot))

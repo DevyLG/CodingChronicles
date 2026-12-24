@@ -1,873 +1,659 @@
-import sqlite3
 import asyncio
+import json
+import logging
 import os
+import sqlite3
+import time
+from contextlib import contextmanager
+
+log = logging.getLogger("bot.database")
 
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_database.db")
+BACKUP_PREFIX = "bot_database_"
+
+# --- What is kept in memory ---
+# Each entry maps an attribute of MyBot to the table behind it. Settings listed here are loaded at
+# startup and changed through MyBot.add_to / remove_from / set_value / clear_value / set_flag,
+# which update the database and the in-memory copy together.
+
+# {guild_id: {value, ...}}  ->  (table, value column)
+GUILD_SETS = {
+    "bot_admins": ("bot_admins", "user_id"),
+    "muted_members": ("muted_members", "user_id"),
+    "voicebanned_members": ("voicebanned_members", "user_id"),
+    "pending_voice_unmutes": ("pending_voice_unmutes", "user_id"),  # Unmuted the next time they join voice
+    "blocked_words": ("blocked_words", "word"),
+    "filter_exempt_roles": ("filter_exempt_roles", "role_id"),
+    "filter_exempt_channels": ("filter_exempt_channels", "channel_id"),
+    "ticket_staff_roles": ("ticket_staff_roles", "role_id"),
+    "autoroles": ("autoroles", "role_id"),
+}
+
+# {guild_id: value}  ->  (table, value column)
+GUILD_VALUES = {
+    "honeypot_channels": ("honeypot_channels", "channel_id"),
+    "honeypot_log_channels": ("honeypot_log_channels", "channel_id"),
+    "mod_log_channels": ("mod_log_channels", "channel_id"),
+    "joinshield_settings": ("joinshield_settings", "min_days"),
+    "audit_log_enabled": ("audit_log_settings", "enabled"),
+}
+
+# {guild_id, ...}  ->  table
+GUILD_FLAGS = {
+    "antispam_guilds": "antispam_guilds",                  # Spam and raid protection is switched on
+    "invite_block_guilds": "invite_block_guilds",          # It also deletes invites to other servers
+    "name_enforced_guilds": "name_enforced_guilds",        # Nickname enforcement is switched on
+    "name_enforce_all_guilds": "name_enforce_all_guilds",  # Every registered nickname is enforced by default
+}
+
+# {channel_id, ...}  ->  mode in channel_toggles
+CHANNEL_MODES = {
+    "reddit_mode_channels": "reddit",
+    "smash_or_pass_channels": "smash_or_pass",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bot_admins (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS voicebanned_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS muted_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS pending_voice_unmutes (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS timed_mutes (guild_id INTEGER, user_id INTEGER, unmute_time INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS channel_toggles (channel_id INTEGER, mode TEXT, PRIMARY KEY (channel_id, mode));
+CREATE TABLE IF NOT EXISTS global_settings (key TEXT PRIMARY KEY, value TEXT);
+
+CREATE TABLE IF NOT EXISTS name_enforced_guilds (guild_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS name_enforce_all_guilds (guild_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS enforced_names (
+    guild_id INTEGER, user_id INTEGER, nickname TEXT, enforcement_state TEXT DEFAULT 'default',
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS mod_log_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+CREATE TABLE IF NOT EXISTS audit_log_settings (guild_id INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS honeypot_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+CREATE TABLE IF NOT EXISTS honeypot_log_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
+CREATE TABLE IF NOT EXISTS joinshield_settings (guild_id INTEGER PRIMARY KEY, min_days INTEGER);
+CREATE TABLE IF NOT EXISTS antispam_guilds (guild_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS invite_block_guilds (guild_id INTEGER PRIMARY KEY);
+-- previous is the @everyone send_messages setting (1, 0 or NULL) the channel had before its lockdown
+CREATE TABLE IF NOT EXISTS lockdowns (channel_id INTEGER PRIMARY KEY, guild_id INTEGER, previous INTEGER);
+
+CREATE TABLE IF NOT EXISTS blocked_words (guild_id INTEGER, word TEXT, PRIMARY KEY (guild_id, word));
+CREATE TABLE IF NOT EXISTS filter_exempt_roles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
+CREATE TABLE IF NOT EXISTS filter_exempt_channels (guild_id INTEGER, channel_id INTEGER, PRIMARY KEY (guild_id, channel_id));
+CREATE TABLE IF NOT EXISTS warnings (
+    warn_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, moderator_id INTEGER,
+    reason TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS giveaways (
+    giveaway_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
+    prize TEXT, winner_count INTEGER, end_time INTEGER, active INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS giveaway_entries (giveaway_id INTEGER, user_id INTEGER, PRIMARY KEY (giveaway_id, user_id));
+CREATE TABLE IF NOT EXISTS role_menus (message_id INTEGER PRIMARY KEY, guild_id INTEGER, channel_id INTEGER);
+CREATE TABLE IF NOT EXISTS role_menu_options (
+    message_id INTEGER, role_id INTEGER, label TEXT, emoji TEXT, PRIMARY KEY (message_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS polls (
+    message_id INTEGER PRIMARY KEY, guild_id INTEGER, channel_id INTEGER, question TEXT, options_json TEXT
+);
+CREATE TABLE IF NOT EXISTS poll_votes (
+    message_id INTEGER, user_id INTEGER, option_index INTEGER, PRIMARY KEY (message_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS tournaments (
+    tournament_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, host_id INTEGER, state_json TEXT, updated_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ticket_staff_roles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
+CREATE TABLE IF NOT EXISTS active_tickets (
+    channel_id INTEGER PRIMARY KEY, guild_id INTEGER, user_id INTEGER, UNIQUE (guild_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS autoroles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
+CREATE TABLE IF NOT EXISTS temp_voice_generators (channel_id INTEGER PRIMARY KEY, guild_id INTEGER);
+CREATE TABLE IF NOT EXISTS temp_voice_channels (channel_id INTEGER PRIMARY KEY, guild_id INTEGER, owner_id INTEGER);
+CREATE TABLE IF NOT EXISTS welcome_settings (
+    guild_id INTEGER PRIMARY KEY, channel_id INTEGER, welcome_msg TEXT, goodbye_msg TEXT
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    reminder_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, channel_id INTEGER,
+    message TEXT, due_time INTEGER, interval_seconds INTEGER DEFAULT 0
+);
+"""
+
+GIVEAWAY_COLUMNS = "giveaway_id, guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id"
+
 
 class DatabaseManager:
+    """All SQLite access. Every public async method runs off the event loop; writes take turns."""
+
     def __init__(self, db_path=DB_FILE):
         self.db_path = db_path
+        self.write_lock = asyncio.Lock()
 
-    def initialize_tables(self):
-        """Initializes SQLite tables and handles schema migrations."""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Performance tuning pragmas
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        
-        # Check if we need to migrate old schema tables
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='reddit_mode_channels'")
-        has_old_channels = cursor.fetchone() is not None
-        
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='enabled_name_enforcements'")
-        has_old_names = cursor.fetchone() is not None
-        
-        # --- Create Core Tables ---
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS bot_admins (
-                guild_id INTEGER,
-                user_id INTEGER,
-                PRIMARY KEY (guild_id, user_id)
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS voicebanned_members (
-                user_id INTEGER PRIMARY KEY
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS muted_members (
-                user_id INTEGER PRIMARY KEY
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS channel_toggles (
-                channel_id INTEGER PRIMARY KEY,
-                mode TEXT
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS name_enforced_guilds (
-                guild_id INTEGER PRIMARY KEY
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS enforced_names (
-                user_id INTEGER PRIMARY KEY,
-                nickname TEXT,
-                enforcement_state TEXT DEFAULT 'default'
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS honeypot_channels (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS honeypot_log_channels (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS global_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
+    # --- Core helpers ---
 
-        # --- Create New Expansion Tables ---
+    def _get_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS joinshield_settings (
-                guild_id INTEGER PRIMARY KEY,
-                min_days INTEGER
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS blocked_words (
-                guild_id INTEGER,
-                word TEXT,
-                PRIMARY KEY (guild_id, word)
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS warnings (
-                warn_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                user_id INTEGER,
-                moderator_id INTEGER,
-                reason TEXT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS giveaways (
-                giveaway_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                channel_id INTEGER,
-                message_id INTEGER,
-                prize TEXT,
-                winner_count INTEGER,
-                end_time INTEGER,
-                active INTEGER DEFAULT 1
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS giveaway_entries (
-                giveaway_id INTEGER,
-                user_id INTEGER,
-                PRIMARY KEY (giveaway_id, user_id)
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS role_menus (
-                message_id INTEGER PRIMARY KEY,
-                guild_id INTEGER,
-                channel_id INTEGER
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS role_menu_options (
-                message_id INTEGER,
-                role_id INTEGER,
-                label TEXT,
-                emoji TEXT,
-                PRIMARY KEY (message_id, role_id)
-            )
-        """)
-        
-        # --- Polishing Feature Tables ---
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS mod_log_channels (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS filter_exempt_roles (
-                guild_id INTEGER,
-                role_id INTEGER,
-                PRIMARY KEY (guild_id, role_id)
-            )
-        """)
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS filter_exempt_channels (
-                guild_id INTEGER,
-                channel_id INTEGER,
-                PRIMARY KEY (guild_id, channel_id)
-            )
-        """)
+    @contextmanager
+    def _transaction(self):
+        """All-or-nothing group of writes on a connection that is always closed."""
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE TRANSACTION")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
-        # --- Ticket System Tables ---
+    async def _transact(self, work):
+        """Runs work(connection) in one transaction and returns its result."""
+        def run():
+            with self._transaction() as conn:
+                return work(conn)
+        async with self.write_lock:
+            return await asyncio.to_thread(run)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS ticket_staff_roles (
-                guild_id INTEGER,
-                role_id INTEGER,
-                PRIMARY KEY (guild_id, role_id)
-            )
-        """)
+    async def _write(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        """Runs a single write. The cursor's rowcount and lastrowid stay readable."""
+        return await self._transact(lambda conn: conn.execute(sql, params))
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS active_tickets (
-                channel_id INTEGER PRIMARY KEY,
-                guild_id INTEGER,
-                user_id INTEGER
-            )
-        """)
-
-        # --- Auto-Roles Tables ---
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS autoroles (
-                guild_id INTEGER,
-                role_id INTEGER,
-                PRIMARY KEY (guild_id, role_id)
-            )
-        """)
-
-        # --- Temporary Voice Channels Tables ---
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS temp_voice_generators (
-                channel_id INTEGER PRIMARY KEY,
-                guild_id INTEGER
-            )
-        """)
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS temp_voice_channels (
-                channel_id INTEGER PRIMARY KEY,
-                guild_id INTEGER,
-                owner_id INTEGER
-            )
-        """)
-
-        # --- Reminders Tables ---
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                reminder_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                user_id INTEGER,
-                channel_id INTEGER,
-                message TEXT,
-                due_time INTEGER
-            )
-        """)
-        
-        # --- Perform Schema Upgrades (Self-Healing) ---
-        
-        # Add required_role_id to giveaways if not exists
-        cursor.execute("PRAGMA table_info(giveaways)")
-        columns = [info[1] for info in cursor.fetchall()]
-        if "required_role_id" not in columns:
-            print("[DB] Migrating giveaways table: adding required_role_id column...")
-            cursor.execute("ALTER TABLE giveaways ADD COLUMN required_role_id INTEGER")
-
-        # Migrate ticket_settings to ticket_staff_roles if exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ticket_settings'")
-        if cursor.fetchone() is not None:
-            print("[DB] Migrating ticket_settings staff roles to new ticket_staff_roles table...")
+    async def _fetch(self, sql: str, params: tuple = ()) -> list[tuple]:
+        def run():
+            conn = self._get_conn()
             try:
-                cursor.execute("SELECT guild_id, staff_role_id FROM ticket_settings")
-                for g_id, r_id in cursor.fetchall():
-                    if r_id:
-                        cursor.execute("INSERT OR IGNORE INTO ticket_staff_roles (guild_id, role_id) VALUES (?, ?)", (g_id, r_id))
-                cursor.execute("DROP TABLE ticket_settings")
-                print("[DB] Ticket settings successfully migrated.")
-            except Exception as e:
-                print(f"[DB] Error migrating ticket settings: {e}")
-        
-        if has_old_channels:
-            print("[DB] Migrating old channel toggles to consolidated channel_toggles table...")
-            try:
-                # Copy reddit mode channels
-                cursor.execute("SELECT channel_id FROM reddit_mode_channels")
-                for (chan_id,) in cursor.fetchall():
-                    cursor.execute("INSERT OR IGNORE INTO channel_toggles (channel_id, mode) VALUES (?, 'reddit')", (chan_id,))
-                    
-                # Copy smash or pass channels
-                cursor.execute("SELECT channel_id FROM smash_or_pass_channels")
-                for (chan_id,) in cursor.fetchall():
-                    cursor.execute("INSERT OR IGNORE INTO channel_toggles (channel_id, mode) VALUES (?, 'smash_or_pass')", (chan_id,))
-                    
-                # Drop deprecated tables
-                cursor.execute("DROP TABLE reddit_mode_channels")
-                cursor.execute("DROP TABLE smash_or_pass_channels")
-                print("[DB] Channel tables successfully consolidated.")
-            except Exception as e:
-                print(f"[DB] Error consolidating channel tables: {e}")
-                
-        if has_old_names:
-            print("[DB] Migrating old name enforcement tables to consolidated enforced_names table...")
-            try:
-                # Read enabled and disabled lists
-                cursor.execute("SELECT user_id FROM enabled_name_enforcements")
-                enabled_ids = {row[0] for row in cursor.fetchall()}
-                
-                cursor.execute("SELECT user_id FROM disabled_name_enforcements")
-                disabled_ids = {row[0] for row in cursor.fetchall()}
-                
-                # Fetch existing nickname records
-                cursor.execute("SELECT user_id, nickname FROM enforced_names")
-                old_names = cursor.fetchall()
-                
-                # Drop and recreate enforced_names with the new schema
-                cursor.execute("DROP TABLE enforced_names")
-                cursor.execute("""
-                    CREATE TABLE enforced_names (
-                        user_id INTEGER PRIMARY KEY,
-                        nickname TEXT,
-                        enforcement_state TEXT DEFAULT 'default'
-                    )
-                """)
-                
-                # Write back records with states
-                for user_id, nickname in old_names:
-                    state = 'default'
-                    if user_id in enabled_ids:
-                        state = 'enabled'
-                    elif user_id in disabled_ids:
-                        state = 'disabled'
-                    cursor.execute("INSERT INTO enforced_names (user_id, nickname, enforcement_state) VALUES (?, ?, ?)", (user_id, nickname, state))
-                    
-                # Drop deprecated tables
-                cursor.execute("DROP TABLE enabled_name_enforcements")
-                cursor.execute("DROP TABLE disabled_name_enforcements")
-                print("[DB] Name enforcement tables successfully consolidated.")
-            except Exception as e:
-                print(f"[DB] Error consolidating name tables: {e}")
-        
-        conn.commit()
-        conn.close()
+                return conn.execute(sql, params).fetchall()
+            finally:
+                conn.close()
+        return await asyncio.to_thread(run)
+
+    async def _fetch_one(self, sql: str, params: tuple = ()) -> tuple | None:
+        rows = await self._fetch(sql, params)
+        return rows[0] if rows else None
+
+    # --- Backups ---
+
+    async def async_backup(self, max_age: int, keep: int) -> str | None:
+        """Copies the database into the backups folder if the newest copy is older than max_age seconds.
+
+        Keeps the newest copies and deletes the rest. Returns the new file's name, or None if it wasn't time yet.
+        """
+        return await asyncio.to_thread(self._backup, max_age, keep)
+
+    def _backup(self, max_age: int, keep: int) -> str | None:
+        folder = os.path.join(os.path.dirname(self.db_path), "backups")
+        os.makedirs(folder, exist_ok=True)
+
+        def saved() -> list[str]:
+            # The date in the name puts them in order
+            return sorted(name for name in os.listdir(folder) if name.startswith(BACKUP_PREFIX) and name.endswith(".db"))
+
+        existing = saved()
+        if existing and 0 <= time.time() - os.path.getmtime(os.path.join(folder, existing[-1])) < max_age:
+            return None
+
+        name = time.strftime(f"{BACKUP_PREFIX}%Y-%m-%d_%H%M%S.db")
+        unfinished = os.path.join(folder, "unfinished.tmp")
+        if os.path.exists(unfinished):
+            os.remove(unfinished)
+        source, copy = self._get_conn(), sqlite3.connect(unfinished)
+        try:
+            source.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")  # So the backup is a single file
+            result = copy.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            copy.close()
+            source.close()
+        if result != "ok":
+            raise sqlite3.DatabaseError(f"The copy is damaged: {result}")
+        os.replace(unfinished, os.path.join(folder, name))
+        for old in saved()[:-keep]:
+            os.remove(os.path.join(folder, old))
+        return name
+
+    # --- Setup & migrations ---
 
     async def init_db(self):
         await asyncio.to_thread(self.initialize_tables)
 
-    def load_all(self):
-        """Loads all data from consolidated database tables into memory."""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Load admins
-        cursor.execute("SELECT guild_id, user_id FROM bot_admins")
-        bot_admins = {}
-        for g, u in cursor.fetchall():
-            if g not in bot_admins:
-                bot_admins[g] = set()
-            bot_admins[g].add(u)
-            
-        # Load voicebanned
-        cursor.execute("SELECT user_id FROM voicebanned_members")
-        voicebanned_members = {row[0] for row in cursor.fetchall()}
-        
-        # Load muted
-        cursor.execute("SELECT user_id FROM muted_members")
-        muted_members = {row[0] for row in cursor.fetchall()}
-        
-        # Load channel toggles (split into reddit/smash sets in memory)
-        cursor.execute("SELECT channel_id, mode FROM channel_toggles")
-        reddit_mode_channels = set()
-        smash_or_pass_channels = set()
-        for chan_id, mode in cursor.fetchall():
-            if mode == 'reddit':
-                reddit_mode_channels.add(chan_id)
-            elif mode == 'smash_or_pass':
-                smash_or_pass_channels.add(chan_id)
-        
-        # Load name enforced guilds
-        cursor.execute("SELECT guild_id FROM name_enforced_guilds")
-        name_enforced_guilds = {row[0] for row in cursor.fetchall()}
-        
-        # Load name enforcements and states
-        cursor.execute("SELECT user_id, nickname, enforcement_state FROM enforced_names")
-        enforced_names = {}
-        enabled_name_enforcements = set()
-        disabled_name_enforcements = set()
-        for user_id, nickname, state in cursor.fetchall():
-            enforced_names[user_id] = nickname
-            if state == 'enabled':
-                enabled_name_enforcements.add(user_id)
-            elif state == 'disabled':
-                disabled_name_enforcements.add(user_id)
-        
-        # Load honeypot channels
-        cursor.execute("SELECT guild_id, channel_id FROM honeypot_channels")
-        honeypot_channels = {row[0]: row[1] for row in cursor.fetchall()}
-        
-        # Load honeypot log channels
-        cursor.execute("SELECT guild_id, channel_id FROM honeypot_log_channels")
-        honeypot_log_channels = {row[0]: row[1] for row in cursor.fetchall()}
-        
-        # Load global settings
-        cursor.execute("SELECT value FROM global_settings WHERE key = 'name_enforcement_on'")
-        row = cursor.fetchone()
-        name_enforcement_on = (row[0] == '1') if row else False
-        
-        # Load joinshield settings
-        cursor.execute("SELECT guild_id, min_days FROM joinshield_settings")
-        joinshield_settings = {row[0]: row[1] for row in cursor.fetchall()}
-        
-        # Load blocked words
-        cursor.execute("SELECT guild_id, word FROM blocked_words")
-        blocked_words = {}
-        for g, w in cursor.fetchall():
-            if g not in blocked_words:
-                blocked_words[g] = set()
-            blocked_words[g].add(w)
-            
-        # Load mod log channels
-        cursor.execute("SELECT guild_id, channel_id FROM mod_log_channels")
-        mod_log_channels = {row[0]: row[1] for row in cursor.fetchall()}
-        
-        # Load filter exempt roles
-        cursor.execute("SELECT guild_id, role_id FROM filter_exempt_roles")
-        filter_exempt_roles = {}
-        for g, r in cursor.fetchall():
-            if g not in filter_exempt_roles:
-                filter_exempt_roles[g] = set()
-            filter_exempt_roles[g].add(r)
-            
-        # Load filter exempt channels
-        cursor.execute("SELECT guild_id, channel_id FROM filter_exempt_channels")
-        filter_exempt_channels = {}
-        for g, c in cursor.fetchall():
-            if g not in filter_exempt_channels:
-                filter_exempt_channels[g] = set()
-            filter_exempt_channels[g].add(c)
+    def initialize_tables(self):
+        """Creates missing tables and upgrades databases made by older versions of the bot."""
+        conn = self._get_conn()
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(SCHEMA)
+        finally:
+            conn.close()
+        with self._transaction() as conn:
+            self._migrate(conn)
 
-        # Load ticket staff roles
-        cursor.execute("SELECT guild_id, role_id FROM ticket_staff_roles")
-        ticket_staff_roles = {}
-        for g, r in cursor.fetchall():
-            if g not in ticket_staff_roles:
-                ticket_staff_roles[g] = set()
-            ticket_staff_roles[g].add(r)
+    def _migrate(self, conn: sqlite3.Connection):
+        def has_table(name):
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
-        # Load autoroles
-        cursor.execute("SELECT guild_id, role_id FROM autoroles")
-        autoroles = {}
-        for g, r in cursor.fetchall():
-            if g not in autoroles:
-                autoroles[g] = set()
-            autoroles[g].add(r)
+        def columns(table):
+            return {row[1]: row for row in conn.execute(f"PRAGMA table_info({table})")}
 
-        # Load temp voice generators
-        cursor.execute("SELECT channel_id FROM temp_voice_generators")
-        temp_generators = {row[0] for row in cursor.fetchall()}
-            
-        conn.close()
-        
-        return {
-            "bot_admins": bot_admins,
-            "voicebanned_members": voicebanned_members,
-            "muted_members": muted_members,
-            "reddit_mode_channels": reddit_mode_channels,
-            "smash_or_pass_channels": smash_or_pass_channels,
-            "name_enforced_guilds": name_enforced_guilds,
-            "enforced_names": enforced_names,
-            "enabled_name_enforcements": enabled_name_enforcements,
-            "disabled_name_enforcements": disabled_name_enforcements,
-            "honeypot_channels": honeypot_channels,
-            "honeypot_log_channels": honeypot_log_channels,
-            "name_enforcement_on": name_enforcement_on,
-            "joinshield_settings": joinshield_settings,
-            "blocked_words": blocked_words,
-            "mod_log_channels": mod_log_channels,
-            "filter_exempt_roles": filter_exempt_roles,
-            "filter_exempt_channels": filter_exempt_channels,
-            "ticket_staff_roles": ticket_staff_roles,
-            "autoroles": autoroles,
-            "temp_generators": temp_generators
-        }
+        def add_column(table, column, definition):
+            if column not in columns(table):
+                log.info("Upgrading %s: adding %s", table, column)
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-    async def get_all_data(self):
+        # Tables from before the bot supported several servers can't be converted: they don't say which server a row was for
+        for table, definition in (
+            ("voicebanned_members", "guild_id INTEGER, user_id INTEGER"),
+            ("muted_members", "guild_id INTEGER, user_id INTEGER"),
+            ("enforced_names", "guild_id INTEGER, user_id INTEGER, nickname TEXT, enforcement_state TEXT DEFAULT 'default'"),
+        ):
+            if "guild_id" not in columns(table):
+                log.warning("Rebuilding %s for multi-server support", table)
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(f"CREATE TABLE {table} ({definition}, PRIMARY KEY (guild_id, user_id))")
+
+        # Older versions allowed only one mode per channel
+        if sum(1 for column in columns("channel_toggles").values() if column[5]) == 1:
+            log.info("Upgrading channel_toggles: allowing several modes per channel")
+            conn.execute("ALTER TABLE channel_toggles RENAME TO channel_toggles_old")
+            conn.execute("CREATE TABLE channel_toggles (channel_id INTEGER, mode TEXT, PRIMARY KEY (channel_id, mode))")
+            conn.execute("INSERT OR IGNORE INTO channel_toggles (channel_id, mode) SELECT channel_id, mode FROM channel_toggles_old")
+            conn.execute("DROP TABLE channel_toggles_old")
+
+        # Even older versions had one table per mode
+        for table, mode in (("reddit_mode_channels", "reddit"), ("smash_or_pass_channels", "smash_or_pass")):
+            if has_table(table):
+                conn.execute(f"INSERT OR IGNORE INTO channel_toggles (channel_id, mode) SELECT channel_id, ? FROM {table}", (mode,))
+                conn.execute(f"DROP TABLE {table}")
+
+        # One open ticket per member
+        if not any(index[2] for index in conn.execute("PRAGMA index_list(active_tickets)")):
+            conn.execute("CREATE UNIQUE INDEX idx_active_tickets_guild_user ON active_tickets (guild_id, user_id)")
+
+        if has_table("ticket_settings"):
+            conn.execute(
+                "INSERT OR IGNORE INTO ticket_staff_roles (guild_id, role_id) "
+                "SELECT guild_id, staff_role_id FROM ticket_settings WHERE staff_role_id"
+            )
+            conn.execute("DROP TABLE ticket_settings")
+
+        # Name enforcement used to have one bot-wide switch
+        row = conn.execute("SELECT value FROM global_settings WHERE key = 'name_enforcement_on'").fetchone()
+        if row:
+            if row[0] == '1':
+                conn.execute("INSERT OR IGNORE INTO name_enforce_all_guilds (guild_id) SELECT guild_id FROM name_enforced_guilds")
+            conn.execute("DELETE FROM global_settings WHERE key = 'name_enforcement_on'")
+
+        add_column("giveaways", "required_role_id", "INTEGER")
+        add_column("giveaways", "winners_json", "TEXT")
+        add_column("reminders", "interval_seconds", "INTEGER DEFAULT 0")
+
+    # --- In-memory settings ---
+
+    async def get_all_data(self) -> dict:
         return await asyncio.to_thread(self.load_all)
 
-    # --- SQL Writers & Specific Table Methods (Sync) ---
+    def load_all(self) -> dict:
+        """Everything MyBot keeps in memory, keyed by attribute name."""
+        conn = self._get_conn()
+        try:
+            data = {}
+            for name, (table, column) in GUILD_SETS.items():
+                data[name] = {}
+                for guild_id, value in conn.execute(f"SELECT guild_id, {column} FROM {table}"):
+                    data[name].setdefault(guild_id, set()).add(value)
+            for name, (table, column) in GUILD_VALUES.items():
+                data[name] = dict(conn.execute(f"SELECT guild_id, {column} FROM {table}"))
+            for name, table in GUILD_FLAGS.items():
+                data[name] = {guild_id for (guild_id,) in conn.execute(f"SELECT guild_id FROM {table}")}
+            for name, mode in CHANNEL_MODES.items():
+                data[name] = {channel_id for (channel_id,) in conn.execute("SELECT channel_id FROM channel_toggles WHERE mode = ?", (mode,))}
 
-    def set_joinshield(self, guild_id, min_days):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO joinshield_settings (guild_id, min_days) VALUES (?, ?)", (guild_id, min_days))
-        conn.commit()
-        conn.close()
+            data["temp_generators"] = {channel_id for (channel_id,) in conn.execute("SELECT channel_id FROM temp_voice_generators")}
+            data["enforced_names"] = {}
+            for guild_id, user_id, nickname, state in conn.execute("SELECT guild_id, user_id, nickname, enforcement_state FROM enforced_names"):
+                data["enforced_names"].setdefault(guild_id, {})[user_id] = (nickname, state)
+            data["welcome_settings"] = {
+                guild_id: {"channel_id": channel_id, "welcome_msg": welcome, "goodbye_msg": goodbye}
+                for guild_id, channel_id, welcome, goodbye in conn.execute("SELECT guild_id, channel_id, welcome_msg, goodbye_msg FROM welcome_settings")
+            }
+            data["tracked_messages"] = {
+                message_id for (message_id,) in conn.execute(
+                    "SELECT message_id FROM role_menus UNION SELECT message_id FROM giveaways UNION SELECT message_id FROM polls"
+                )
+            }
+            return data
+        finally:
+            conn.close()
 
-    def add_blocked_word(self, guild_id, word):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO blocked_words (guild_id, word) VALUES (?, ?)", (guild_id, word.lower().strip()))
-        conn.commit()
-        conn.close()
+    async def async_add_to_set(self, name: str, guild_id: int, value):
+        table, column = GUILD_SETS[name]
+        await self._write(f"INSERT OR IGNORE INTO {table} (guild_id, {column}) VALUES (?, ?)", (guild_id, value))
 
-    def remove_blocked_word(self, guild_id, word):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM blocked_words WHERE guild_id = ? AND word = ?", (guild_id, word.lower().strip()))
-        conn.commit()
-        conn.close()
+    async def async_remove_from_set(self, name: str, guild_id: int, value):
+        table, column = GUILD_SETS[name]
+        await self._write(f"DELETE FROM {table} WHERE guild_id = ? AND {column} = ?", (guild_id, value))
 
-    def add_warning(self, guild_id, user_id, moderator_id, reason):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO warnings (guild_id, user_id, moderator_id, reason) VALUES (?, ?, ?, ?)", 
-                       (guild_id, user_id, moderator_id, reason))
-        conn.commit()
-        conn.close()
+    async def async_set_value(self, name: str, guild_id: int, value):
+        table, column = GUILD_VALUES[name]
+        await self._write(f"INSERT OR REPLACE INTO {table} (guild_id, {column}) VALUES (?, ?)", (guild_id, value))
 
-    def get_warnings(self, guild_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT moderator_id, reason, timestamp FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY timestamp DESC", 
-                       (guild_id, user_id))
-        res = cursor.fetchall()
-        conn.close()
-        return res
+    async def async_clear_value(self, name: str, guild_id: int):
+        await self._write(f"DELETE FROM {GUILD_VALUES[name][0]} WHERE guild_id = ?", (guild_id,))
 
-    def clear_warnings(self, guild_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
-        conn.commit()
-        conn.close()
+    async def async_set_flag(self, name: str, guild_id: int, enabled: bool):
+        if enabled:
+            await self._write(f"INSERT OR IGNORE INTO {GUILD_FLAGS[name]} (guild_id) VALUES (?)", (guild_id,))
+        else:
+            await self._write(f"DELETE FROM {GUILD_FLAGS[name]} WHERE guild_id = ?", (guild_id,))
 
-    def create_giveaway(self, guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id=None):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO giveaways (guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id) VALUES (?, ?, ?, ?, ?, ?, ?)", 
-                       (guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id))
-        g_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-        return g_id
+    async def async_set_channel_mode(self, name: str, channel_id: int, enabled: bool):
+        params = (channel_id, CHANNEL_MODES[name])
+        if enabled:
+            await self._write("INSERT OR IGNORE INTO channel_toggles (channel_id, mode) VALUES (?, ?)", params)
+        else:
+            await self._write("DELETE FROM channel_toggles WHERE channel_id = ? AND mode = ?", params)
 
-    def get_giveaway_requirement(self, giveaway_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT required_role_id FROM giveaways WHERE giveaway_id = ?", (giveaway_id,))
-        row = cursor.fetchone()
-        conn.close()
+    async def async_set_enforced_name(self, guild_id: int, user_id: int, nickname: str, state: str):
+        await self._write(
+            "INSERT OR REPLACE INTO enforced_names (guild_id, user_id, nickname, enforcement_state) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, nickname, state)
+        )
+
+    async def async_remove_enforced_name(self, guild_id: int, user_id: int):
+        await self._write("DELETE FROM enforced_names WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+
+    async def async_set_welcome_settings(self, guild_id: int, channel_id: int, welcome_msg: str, goodbye_msg: str):
+        await self._write(
+            "INSERT OR REPLACE INTO welcome_settings (guild_id, channel_id, welcome_msg, goodbye_msg) VALUES (?, ?, ?, ?)",
+            (guild_id, channel_id, welcome_msg, goodbye_msg)
+        )
+
+    async def async_disable_welcome_settings(self, guild_id: int):
+        await self._write("DELETE FROM welcome_settings WHERE guild_id = ?", (guild_id,))
+
+    # --- Bot-wide settings ---
+
+    async def async_get_setting(self, key: str) -> str | None:
+        row = await self._fetch_one("SELECT value FROM global_settings WHERE key = ?", (key,))
         return row[0] if row else None
 
-    def update_giveaway_message(self, giveaway_id, message_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("UPDATE giveaways SET message_id = ? WHERE giveaway_id = ?", (message_id, giveaway_id))
-        conn.commit()
-        conn.close()
+    async def async_set_setting(self, key: str, value: str):
+        await self._write("INSERT OR REPLACE INTO global_settings (key, value) VALUES (?, ?)", (key, value))
 
-    def load_active_giveaways(self):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT giveaway_id, guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id FROM giveaways WHERE active = 1")
-        res = cursor.fetchall()
-        conn.close()
-        return res
+    # --- Clean-up after deleted messages and channels ---
 
-    def add_giveaway_entry(self, giveaway_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO giveaway_entries (giveaway_id, user_id) VALUES (?, ?)", (giveaway_id, user_id))
-        conn.commit()
-        conn.close()
+    async def async_forget_messages(self, message_ids):
+        """Drops the role menus, giveaways and polls that belonged to deleted messages."""
+        ids = [(message_id,) for message_id in message_ids]
 
-    def remove_giveaway_entry(self, giveaway_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM giveaway_entries WHERE giveaway_id = ? AND user_id = ?", (giveaway_id, user_id))
-        conn.commit()
-        conn.close()
+        def work(conn):
+            conn.executemany("DELETE FROM giveaway_entries WHERE giveaway_id IN (SELECT giveaway_id FROM giveaways WHERE message_id = ?)", ids)
+            for table in ("giveaways", "role_menus", "role_menu_options", "polls", "poll_votes"):
+                conn.executemany(f"DELETE FROM {table} WHERE message_id = ?", ids)
+        await self._transact(work)
 
-    def get_giveaway_entries(self, giveaway_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT user_id FROM giveaway_entries WHERE giveaway_id = ?", (giveaway_id,))
-        res = [row[0] for row in cursor.fetchall()]
-        conn.close()
-        return res
+    async def async_forget_channel(self, channel_id: int):
+        """Drops per-channel records of a deleted channel."""
+        def work(conn):
+            for table in ("active_tickets", "temp_voice_generators", "lockdowns", "channel_toggles", "filter_exempt_channels"):
+                conn.execute(f"DELETE FROM {table} WHERE channel_id = ?", (channel_id,))
+        await self._transact(work)
 
-    def end_giveaway(self, giveaway_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("UPDATE giveaways SET active = 0 WHERE giveaway_id = ?", (giveaway_id,))
-        conn.commit()
-        conn.close()
+    # --- Warnings ---
 
-    def create_role_menu(self, message_id, guild_id, channel_id, options):
-        # options is a list of (role_id, label, emoji)
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO role_menus (message_id, guild_id, channel_id) VALUES (?, ?, ?)", 
-                       (message_id, guild_id, channel_id))
-        cursor.execute("DELETE FROM role_menu_options WHERE message_id = ?", (message_id,))
-        for role_id, label, emoji in options:
-            cursor.execute("INSERT OR REPLACE INTO role_menu_options (message_id, role_id, label, emoji) VALUES (?, ?, ?, ?)", 
-                           (message_id, role_id, label, emoji))
-        conn.commit()
-        conn.close()
+    async def async_add_warning(self, guild_id: int, user_id: int, moderator_id: int, reason: str) -> int:
+        """Adds a warning and returns how many the member now has."""
+        def work(conn):
+            conn.execute(
+                "INSERT INTO warnings (guild_id, user_id, moderator_id, reason) VALUES (?, ?, ?, ?)",
+                (guild_id, user_id, moderator_id, reason)
+            )
+            return conn.execute("SELECT COUNT(*) FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()[0]
+        return await self._transact(work)
 
-    def load_all_role_menus(self):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT message_id, guild_id, channel_id FROM role_menus")
-        menus = cursor.fetchall()
-        res = []
-        for msg_id, g_id, c_id in menus:
-            cursor.execute("SELECT role_id, label, emoji FROM role_menu_options WHERE message_id = ?", (msg_id,))
-            options = cursor.fetchall()
-            res.append({
-                "message_id": msg_id,
-                "guild_id": g_id,
-                "channel_id": c_id,
-                "options": options
-            })
-        conn.close()
-        return res
+    async def async_get_warnings(self, guild_id: int, user_id: int):
+        """Newest first: (moderator_id, reason, timestamp as UTC text)."""
+        return await self._fetch(
+            "SELECT moderator_id, reason, timestamp FROM warnings WHERE guild_id = ? AND user_id = ? ORDER BY warn_id DESC",
+            (guild_id, user_id)
+        )
 
-    def set_mod_log_channel(self, guild_id, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO mod_log_channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, channel_id))
-        conn.commit()
-        conn.close()
+    async def async_clear_warnings(self, guild_id: int, user_id: int) -> int:
+        return (await self._write("DELETE FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))).rowcount
 
-    def add_filter_exempt_role(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO filter_exempt_roles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id))
-        conn.commit()
-        conn.close()
+    # --- Timed mutes & lockdowns ---
 
-    def remove_filter_exempt_role(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM filter_exempt_roles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id))
-        conn.commit()
-        conn.close()
+    async def async_set_timed_mute(self, guild_id: int, user_id: int, unmute_time: int):
+        await self._write("INSERT OR REPLACE INTO timed_mutes (guild_id, user_id, unmute_time) VALUES (?, ?, ?)", (guild_id, user_id, unmute_time))
 
-    def add_filter_exempt_channel(self, guild_id, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO filter_exempt_channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, channel_id))
-        conn.commit()
-        conn.close()
+    async def async_remove_timed_mute(self, guild_id: int, user_id: int):
+        await self._write("DELETE FROM timed_mutes WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
 
-    def remove_filter_exempt_channel(self, guild_id, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM filter_exempt_channels WHERE guild_id = ? AND channel_id = ?", (guild_id, channel_id))
-        conn.commit()
-        conn.close()
+    async def async_get_timed_mutes(self) -> dict[tuple[int, int], int]:
+        """When each timed mute ends, as {(guild_id, user_id): time}."""
+        rows = await self._fetch("SELECT guild_id, user_id, unmute_time FROM timed_mutes")
+        return {(guild_id, user_id): ends for guild_id, user_id, ends in rows}
 
-    def add_ticket_staff_role(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO ticket_staff_roles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id))
-        conn.commit()
-        conn.close()
+    async def async_get_due_mutes(self, now: int):
+        return await self._fetch("SELECT guild_id, user_id FROM timed_mutes WHERE unmute_time <= ?", (now,))
 
-    def remove_ticket_staff_role(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM ticket_staff_roles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id))
-        conn.commit()
-        conn.close()
+    async def async_add_lockdown(self, channel_id: int, guild_id: int, previous: bool | None) -> bool:
+        """Records a lockdown. Returns False (keeping the original record) if the channel is already locked."""
+        cursor = await self._write(
+            "INSERT OR IGNORE INTO lockdowns (channel_id, guild_id, previous) VALUES (?, ?, ?)", (channel_id, guild_id, previous)
+        )
+        return cursor.rowcount > 0
 
-    def create_ticket(self, channel_id, guild_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO active_tickets (channel_id, guild_id, user_id) VALUES (?, ?, ?)", (channel_id, guild_id, user_id))
-        conn.commit()
-        conn.close()
+    async def async_get_lockdown(self, channel_id: int) -> tuple[bool, bool | None]:
+        """Returns (is_locked, previous send_messages setting)."""
+        row = await self._fetch_one("SELECT previous FROM lockdowns WHERE channel_id = ?", (channel_id,))
+        if row is None:
+            return False, None
+        return True, None if row[0] is None else bool(row[0])
 
-    def get_user_ticket(self, guild_id, user_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT channel_id FROM active_tickets WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
-        row = cursor.fetchone()
-        conn.close()
-        return row[0] if row else None
+    async def async_remove_lockdown(self, channel_id: int):
+        await self._write("DELETE FROM lockdowns WHERE channel_id = ?", (channel_id,))
 
-    def is_ticket_channel(self, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT user_id FROM active_tickets WHERE channel_id = ?", (channel_id,))
-        row = cursor.fetchone()
-        conn.close()
-        return row is not None
+    async def async_get_locked_channels(self, guild_id: int) -> list[int]:
+        return [row[0] for row in await self._fetch("SELECT channel_id FROM lockdowns WHERE guild_id = ?", (guild_id,))]
 
-    def delete_ticket(self, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM active_tickets WHERE channel_id = ?", (channel_id,))
-        conn.commit()
-        conn.close()
+    # --- Giveaways ---
 
-    def add_autorole(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO autoroles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id))
-        conn.commit()
-        conn.close()
+    async def async_create_giveaway(self, guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id=None) -> int:
+        cursor = await self._write(
+            "INSERT INTO giveaways (guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id)
+        )
+        return cursor.lastrowid
 
-    def remove_autorole(self, guild_id, role_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM autoroles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id))
-        conn.commit()
-        conn.close()
-
-    def add_temp_generator(self, channel_id, guild_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO temp_voice_generators (channel_id, guild_id) VALUES (?, ?)", (channel_id, guild_id))
-        conn.commit()
-        conn.close()
-
-    def remove_temp_generator(self, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM temp_voice_generators WHERE channel_id = ?", (channel_id,))
-        conn.commit()
-        conn.close()
-
-    def add_temp_voice(self, channel_id, guild_id, owner_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES (?, ?, ?)", (channel_id, guild_id, owner_id))
-        conn.commit()
-        conn.close()
-
-    def delete_temp_voice(self, channel_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM temp_voice_channels WHERE channel_id = ?", (channel_id,))
-        conn.commit()
-        conn.close()
-
-    def get_all_temp_voices(self):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT channel_id, guild_id, owner_id FROM temp_voice_channels")
-        res = cursor.fetchall()
-        conn.close()
-        return res
-
-    def add_reminder(self, guild_id, user_id, channel_id, message, due_time):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("INSERT INTO reminders (guild_id, user_id, channel_id, message, due_time) VALUES (?, ?, ?, ?, ?)", 
-                       (guild_id, user_id, channel_id, message, due_time))
-        conn.commit()
-        conn.close()
-
-    def get_due_reminders(self, now):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT reminder_id, guild_id, user_id, channel_id, message FROM reminders WHERE due_time <= ?", (now,))
-        res = cursor.fetchall()
-        conn.close()
-        return res
-
-    def delete_reminder(self, reminder_id):
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM reminders WHERE reminder_id = ?", (reminder_id,))
-        conn.commit()
-        conn.close()
-
-    # --- SQL Writers & Specific Table Methods (Async) ---
-
-    async def async_set_joinshield(self, guild_id, min_days):
-        await asyncio.to_thread(self.set_joinshield, guild_id, min_days)
-
-    async def async_add_blocked_word(self, guild_id, word):
-        await asyncio.to_thread(self.add_blocked_word, guild_id, word)
-
-    async def async_remove_blocked_word(self, guild_id, word):
-        await asyncio.to_thread(self.remove_blocked_word, guild_id, word)
-
-    async def async_add_warning(self, guild_id, user_id, moderator_id, reason):
-        await asyncio.to_thread(self.add_warning, guild_id, user_id, moderator_id, reason)
-
-    async def async_get_warnings(self, guild_id, user_id):
-        return await asyncio.to_thread(self.get_warnings, guild_id, user_id)
-
-    async def async_clear_warnings(self, guild_id, user_id):
-        await asyncio.to_thread(self.clear_warnings, guild_id, user_id)
-
-    async def async_create_giveaway(self, guild_id, channel_id, message_id, prize, winners, end_time, required_role_id=None):
-        return await asyncio.to_thread(self.create_giveaway, guild_id, channel_id, message_id, prize, winners, end_time, required_role_id)
-
-    async def async_get_giveaway_requirement(self, giveaway_id):
-        return await asyncio.to_thread(self.get_giveaway_requirement, giveaway_id)
-
-    async def async_update_giveaway_message(self, giveaway_id, message_id):
-        await asyncio.to_thread(self.update_giveaway_message, giveaway_id, message_id)
+    async def async_update_giveaway_message(self, giveaway_id: int, message_id: int):
+        await self._write("UPDATE giveaways SET message_id = ? WHERE giveaway_id = ?", (message_id, giveaway_id))
 
     async def async_load_active_giveaways(self):
-        return await asyncio.to_thread(self.load_active_giveaways)
+        return await self._fetch(f"SELECT {GIVEAWAY_COLUMNS} FROM giveaways WHERE active = 1")
 
-    async def async_add_giveaway_entry(self, giveaway_id, user_id):
-        await asyncio.to_thread(self.add_giveaway_entry, giveaway_id, user_id)
+    async def async_get_giveaway(self, giveaway_id: int, guild_id: int):
+        """Returns (GIVEAWAY_COLUMNS..., active, previous winners) or None if it isn't from this server."""
+        row = await self._fetch_one(
+            f"SELECT {GIVEAWAY_COLUMNS}, active, winners_json FROM giveaways WHERE giveaway_id = ? AND guild_id = ?", (giveaway_id, guild_id)
+        )
+        return (*row[:-2], bool(row[-2]), json.loads(row[-1] or "[]")) if row else None
 
-    async def async_remove_giveaway_entry(self, giveaway_id, user_id):
-        await asyncio.to_thread(self.remove_giveaway_entry, giveaway_id, user_id)
+    async def async_list_giveaways(self, guild_id: int, active: bool):
+        """The latest 25 as (giveaway_id, prize)."""
+        return await self._fetch(
+            "SELECT giveaway_id, prize FROM giveaways WHERE guild_id = ? AND active = ? ORDER BY giveaway_id DESC LIMIT 25", (guild_id, int(active))
+        )
 
-    async def async_get_giveaway_entries(self, giveaway_id):
-        return await asyncio.to_thread(self.get_giveaway_entries, giveaway_id)
+    async def async_toggle_giveaway_entry(self, giveaway_id: int, user_id: int) -> tuple[bool, int] | None:
+        """Enters or leaves a giveaway. Returns (entered, total entries), or None if it has already ended."""
+        def work(conn):
+            if not conn.execute("SELECT 1 FROM giveaways WHERE giveaway_id = ? AND active = 1", (giveaway_id,)).fetchone():
+                return None
+            left = conn.execute("DELETE FROM giveaway_entries WHERE giveaway_id = ? AND user_id = ?", (giveaway_id, user_id)).rowcount > 0
+            if not left:
+                conn.execute("INSERT INTO giveaway_entries (giveaway_id, user_id) VALUES (?, ?)", (giveaway_id, user_id))
+            total = conn.execute("SELECT COUNT(*) FROM giveaway_entries WHERE giveaway_id = ?", (giveaway_id,)).fetchone()[0]
+            return not left, total
+        return await self._transact(work)
 
-    async def async_end_giveaway(self, giveaway_id):
-        await asyncio.to_thread(self.end_giveaway, giveaway_id)
+    async def async_get_giveaway_requirement(self, giveaway_id: int) -> int | None:
+        row = await self._fetch_one("SELECT required_role_id FROM giveaways WHERE giveaway_id = ?", (giveaway_id,))
+        return row[0] if row else None
 
-    async def async_create_role_menu(self, message_id, guild_id, channel_id, options):
-        await asyncio.to_thread(self.create_role_menu, message_id, guild_id, channel_id, options)
+    async def async_get_giveaway_entries(self, giveaway_id: int) -> list[int]:
+        return [row[0] for row in await self._fetch("SELECT user_id FROM giveaway_entries WHERE giveaway_id = ?", (giveaway_id,))]
 
-    async def async_load_all_role_menus(self):
-        return await asyncio.to_thread(self.load_all_role_menus)
+    async def async_end_giveaway(self, giveaway_id: int) -> bool:
+        """Marks a giveaway as ended. Returns False if something else already ended it."""
+        return (await self._write("UPDATE giveaways SET active = 0 WHERE giveaway_id = ? AND active = 1", (giveaway_id,))).rowcount > 0
 
-    async def async_set_mod_log_channel(self, guild_id, channel_id):
-        await asyncio.to_thread(self.set_mod_log_channel, guild_id, channel_id)
+    async def async_reactivate_giveaway(self, giveaway_id: int):
+        await self._write("UPDATE giveaways SET active = 1 WHERE giveaway_id = ?", (giveaway_id,))
 
-    async def async_add_filter_exempt_role(self, guild_id, role_id):
-        await asyncio.to_thread(self.add_filter_exempt_role, guild_id, role_id)
+    async def async_save_giveaway_winners(self, giveaway_id: int, winner_ids: list[int]):
+        await self._write("UPDATE giveaways SET winners_json = ? WHERE giveaway_id = ?", (json.dumps(winner_ids), giveaway_id))
 
-    async def async_remove_filter_exempt_role(self, guild_id, role_id):
-        await asyncio.to_thread(self.remove_filter_exempt_role, guild_id, role_id)
+    async def async_delete_giveaway(self, giveaway_id: int):
+        def work(conn):
+            conn.execute("DELETE FROM giveaway_entries WHERE giveaway_id = ?", (giveaway_id,))
+            conn.execute("DELETE FROM giveaways WHERE giveaway_id = ?", (giveaway_id,))
+        await self._transact(work)
 
-    async def async_add_filter_exempt_channel(self, guild_id, channel_id):
-        await asyncio.to_thread(self.add_filter_exempt_channel, guild_id, channel_id)
+    # --- Role menus ---
 
-    async def async_remove_filter_exempt_channel(self, guild_id, channel_id):
-        await asyncio.to_thread(self.remove_filter_exempt_channel, guild_id, channel_id)
+    async def async_create_role_menu(self, message_id: int, guild_id: int, channel_id: int, options):
+        """options: [(role_id, label, emoji)]"""
+        def work(conn):
+            conn.execute("INSERT OR REPLACE INTO role_menus (message_id, guild_id, channel_id) VALUES (?, ?, ?)", (message_id, guild_id, channel_id))
+            conn.executemany(
+                "INSERT OR REPLACE INTO role_menu_options (message_id, role_id, label, emoji) VALUES (?, ?, ?, ?)",
+                [(message_id, *option) for option in options]
+            )
+        await self._transact(work)
 
-    async def async_add_ticket_staff_role(self, guild_id, role_id):
-        await asyncio.to_thread(self.add_ticket_staff_role, guild_id, role_id)
+    async def async_load_all_role_menus(self) -> dict[int, list[tuple]]:
+        """{message_id: [(role_id, label, emoji)]}"""
+        menus = {}
+        for message_id, *option in await self._fetch("SELECT message_id, role_id, label, emoji FROM role_menu_options ORDER BY rowid"):
+            menus.setdefault(message_id, []).append(tuple(option))
+        return menus
 
-    async def async_remove_ticket_staff_role(self, guild_id, role_id):
-        await asyncio.to_thread(self.remove_ticket_staff_role, guild_id, role_id)
+    # --- Polls ---
 
-    async def async_create_ticket(self, channel_id, guild_id, user_id):
-        await asyncio.to_thread(self.create_ticket, channel_id, guild_id, user_id)
+    async def async_create_poll(self, message_id: int, guild_id: int, channel_id: int, question: str, options_json: str):
+        await self._write(
+            "INSERT OR REPLACE INTO polls (message_id, guild_id, channel_id, question, options_json) VALUES (?, ?, ?, ?, ?)",
+            (message_id, guild_id, channel_id, question, options_json)
+        )
 
-    async def async_get_user_ticket(self, guild_id, user_id):
-        return await asyncio.to_thread(self.get_user_ticket, guild_id, user_id)
+    async def async_load_all_polls(self):
+        return await self._fetch("SELECT message_id, question, options_json FROM polls")
 
-    async def async_is_ticket_channel(self, channel_id):
-        return await asyncio.to_thread(self.is_ticket_channel, channel_id)
+    async def async_cast_poll_vote(self, message_id: int, user_id: int, option_index: int, num_options: int) -> tuple[bool, list[int]]:
+        """Votes, moves a vote, or takes it back when clicked twice. Returns (has a vote now, votes per option)."""
+        def work(conn):
+            row = conn.execute("SELECT option_index FROM poll_votes WHERE message_id = ? AND user_id = ?", (message_id, user_id)).fetchone()
+            removing = row is not None and row[0] == option_index
+            if removing:
+                conn.execute("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?", (message_id, user_id))
+            else:
+                conn.execute("INSERT OR REPLACE INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)", (message_id, user_id, option_index))
+            counts = [0] * num_options
+            for index, count in conn.execute("SELECT option_index, COUNT(*) FROM poll_votes WHERE message_id = ? GROUP BY option_index", (message_id,)):
+                if 0 <= index < num_options:
+                    counts[index] = count
+            return not removing, counts
+        return await self._transact(work)
 
-    async def async_delete_ticket(self, channel_id):
-        await asyncio.to_thread(self.delete_ticket, channel_id)
+    # --- Tickets ---
 
-    async def async_add_autorole(self, guild_id, role_id):
-        await asyncio.to_thread(self.add_autorole, guild_id, role_id)
+    async def async_create_ticket(self, channel_id: int, guild_id: int, user_id: int):
+        await self._write("INSERT OR REPLACE INTO active_tickets (channel_id, guild_id, user_id) VALUES (?, ?, ?)", (channel_id, guild_id, user_id))
 
-    async def async_remove_autorole(self, guild_id, role_id):
-        await asyncio.to_thread(self.remove_autorole, guild_id, role_id)
+    async def async_get_user_ticket(self, guild_id: int, user_id: int) -> int | None:
+        row = await self._fetch_one("SELECT channel_id FROM active_tickets WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+        return row[0] if row else None
 
-    async def async_add_temp_generator(self, channel_id, guild_id):
-        await asyncio.to_thread(self.add_temp_generator, channel_id, guild_id)
+    async def async_is_ticket_channel(self, channel_id: int) -> bool:
+        return await self._fetch_one("SELECT 1 FROM active_tickets WHERE channel_id = ?", (channel_id,)) is not None
 
-    async def async_remove_temp_generator(self, channel_id):
-        await asyncio.to_thread(self.remove_temp_generator, channel_id)
+    async def async_delete_ticket(self, channel_id: int):
+        await self._write("DELETE FROM active_tickets WHERE channel_id = ?", (channel_id,))
 
-    async def async_add_temp_voice(self, channel_id, guild_id, owner_id):
-        await asyncio.to_thread(self.add_temp_voice, channel_id, guild_id, owner_id)
+    # --- Temporary voice channels ---
 
-    async def async_delete_temp_voice(self, channel_id):
-        await asyncio.to_thread(self.delete_temp_voice, channel_id)
+    async def async_add_temp_generator(self, channel_id: int, guild_id: int):
+        await self._write("INSERT OR IGNORE INTO temp_voice_generators (channel_id, guild_id) VALUES (?, ?)", (channel_id, guild_id))
+
+    async def async_remove_temp_generator(self, channel_id: int):
+        await self._write("DELETE FROM temp_voice_generators WHERE channel_id = ?", (channel_id,))
+
+    async def async_add_temp_voice(self, channel_id: int, guild_id: int, owner_id: int):
+        await self._write("INSERT OR REPLACE INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES (?, ?, ?)", (channel_id, guild_id, owner_id))
+
+    async def async_update_temp_voice_owner(self, channel_id: int, owner_id: int):
+        await self._write("UPDATE temp_voice_channels SET owner_id = ? WHERE channel_id = ?", (owner_id, channel_id))
+
+    async def async_delete_temp_voice(self, channel_id: int):
+        await self._write("DELETE FROM temp_voice_channels WHERE channel_id = ?", (channel_id,))
 
     async def async_get_all_temp_voices(self):
-        return await asyncio.to_thread(self.get_all_temp_voices)
+        return await self._fetch("SELECT channel_id, guild_id, owner_id FROM temp_voice_channels")
 
-    async def async_add_reminder(self, guild_id, user_id, channel_id, message, due_time):
-        await asyncio.to_thread(self.add_reminder, guild_id, user_id, channel_id, message, due_time)
+    # --- Reminders ---
 
-    async def async_get_due_reminders(self, now):
-        return await asyncio.to_thread(self.get_due_reminders, now)
+    async def async_add_reminder(self, guild_id, user_id, channel_id, message, due_time, interval_seconds, max_active) -> bool:
+        """Adds a reminder unless the user already has max_active of them. Returns whether it was added."""
+        cursor = await self._write(
+            "INSERT INTO reminders (guild_id, user_id, channel_id, message, due_time, interval_seconds) "
+            "SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM reminders WHERE user_id = ?) < ?",
+            (guild_id, user_id, channel_id, message, due_time, interval_seconds, user_id, max_active)
+        )
+        return cursor.rowcount > 0
 
-    async def async_delete_reminder(self, reminder_id):
-        await asyncio.to_thread(self.delete_reminder, reminder_id)
+    async def async_get_user_reminders(self, user_id: int):
+        return await self._fetch(
+            "SELECT reminder_id, message, due_time, COALESCE(interval_seconds, 0) FROM reminders WHERE user_id = ? ORDER BY due_time", (user_id,)
+        )
+
+    async def async_cancel_user_reminder(self, reminder_id: int, user_id: int) -> bool:
+        """Deletes a reminder only if it belongs to user_id. Returns whether one was deleted."""
+        return (await self._write("DELETE FROM reminders WHERE reminder_id = ? AND user_id = ?", (reminder_id, user_id))).rowcount > 0
+
+    async def async_get_due_reminders(self, now: int):
+        return await self._fetch(
+            "SELECT reminder_id, guild_id, user_id, channel_id, message, due_time, COALESCE(interval_seconds, 0) FROM reminders WHERE due_time <= ?", (now,)
+        )
+
+    async def async_reschedule_reminder(self, reminder_id: int, next_due_time: int):
+        await self._write("UPDATE reminders SET due_time = ? WHERE reminder_id = ?", (next_due_time, reminder_id))
+
+    async def async_delete_reminder(self, reminder_id: int):
+        await self._write("DELETE FROM reminders WHERE reminder_id = ?", (reminder_id,))
+
+    # --- Tournaments ---
+
+    async def async_create_tournament(self, guild_id: int | None, host_id: int, state_json: str, now: int) -> int:
+        cursor = await self._write(
+            "INSERT INTO tournaments (guild_id, host_id, state_json, updated_at) VALUES (?, ?, ?, ?)", (guild_id, host_id, state_json, now)
+        )
+        return cursor.lastrowid
+
+    async def async_get_tournament(self, tournament_id: int):
+        """Returns (host_id, state_json) or None."""
+        return await self._fetch_one("SELECT host_id, state_json FROM tournaments WHERE tournament_id = ?", (tournament_id,))
+
+    async def async_save_tournament(self, tournament_id: int, state_json: str, now: int):
+        await self._write("UPDATE tournaments SET state_json = ?, updated_at = ? WHERE tournament_id = ?", (state_json, now, tournament_id))
+
+    async def async_delete_tournament(self, tournament_id: int):
+        await self._write("DELETE FROM tournaments WHERE tournament_id = ?", (tournament_id,))
+
+    async def async_prune_tournaments(self, older_than: int):
+        await self._write("DELETE FROM tournaments WHERE updated_at < ?", (older_than,))

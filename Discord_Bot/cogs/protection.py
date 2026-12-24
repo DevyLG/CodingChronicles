@@ -1,122 +1,116 @@
+import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_allowed
+from cogs.utils import check_is_allowed, log_mod_action, send_log, try_send, user_label
+
+log = logging.getLogger("bot.protection")
 
 class ProtectionCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="lockdown", description="Freezes or unfreezes a text channel (prevents members from messaging).")
-    @app_commands.describe(
-        channel="The text channel to target (Defaults to current channel)",
-        state="Freeze the channel (on) or unfreeze it (off)"
-    )
+    @app_commands.command(name="lockdown", description="Stops members from talking in a channel, or lets them talk again.")
+    @app_commands.describe(state="Lock or unlock the channel", channel="Which channel (this one if left empty)")
     @app_commands.choices(state=[
-        app_commands.Choice(name="On (Freeze)", value="on"),
-        app_commands.Choice(name="Off (Unfreeze)", value="off")
+        app_commands.Choice(name="On (lock)", value="on"),
+        app_commands.Choice(name="Off (unlock)", value="off")
     ])
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def lockdown(self, interaction: discord.Interaction, state: str, channel: discord.TextChannel = None):
-        target_channel = channel or interaction.channel
-        guild = interaction.guild
-        everyone_role = guild.default_role
+        channel = channel or interaction.channel
+        if isinstance(channel, discord.Thread):
+            await interaction.response.send_message("❌ Threads can't be locked with this. Use it on the channel the thread is in.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        db = self.bot.db
+        everyone = interaction.guild.default_role
+        overwrite = channel.overwrites_for(everyone)
+        locking = state == "on"
 
-        if state == "on":
-            # Set send_messages override to False for @everyone
-            try:
-                await target_channel.set_permissions(everyone_role, send_messages=False, reason="Emergency channel lockdown.")
-                await interaction.response.send_message(f"🔒 **Lockdown Active**: {target_channel.mention} has been frozen.", ephemeral=True)
-                
-                # Send alert to channel
-                embed = discord.Embed(
-                    title="🔒 Channel Lockdown",
-                    description="This channel has been temporarily frozen by staff. Regular members cannot send messages until further notice.",
-                    color=discord.Color.red()
-                )
-                await target_channel.send(embed=embed)
-            except discord.Forbidden:
-                await interaction.response.send_message("❌ Error: Bot lacks permissions to manage channel permissions.", ephemeral=True)
+        if locking:
+            # Remember the current setting so unlocking restores it exactly
+            if not await db.async_add_lockdown(channel.id, interaction.guild.id, overwrite.send_messages):
+                await interaction.followup.send(f"ℹ️ {channel.mention} is already locked.", ephemeral=True)
+                return
+            overwrite.send_messages = False
         else:
-            # Revert send_messages override for @everyone
-            try:
-                await target_channel.set_permissions(everyone_role, send_messages=None, reason="Lockdown lifted.")
-                await interaction.response.send_message(f"🔓 **Lockdown Lifted**: {target_channel.mention} has been unfrozen.", ephemeral=True)
-                
-                # Send alert to channel
-                embed = discord.Embed(
-                    title="🔓 Lockdown Lifted",
-                    description="This channel has been unfrozen. You may send messages again.",
-                    color=discord.Color.green()
+            locked, previous = await db.async_get_lockdown(channel.id)
+            if not locked:
+                await interaction.followup.send(
+                    f"❌ {channel.mention} wasn't locked with `/lockdown`, so there is nothing to undo. "
+                    "To change who can talk there, edit the channel's permissions.",
+                    ephemeral=True
                 )
-                await target_channel.send(embed=embed)
-            except discord.Forbidden:
-                await interaction.response.send_message("❌ Error: Bot lacks permissions to manage channel permissions.", ephemeral=True)
+                return
+            overwrite.send_messages = previous
 
-    @app_commands.command(name="joinshield", description="Sets up age-gate protection for new accounts joining the server.")
-    @app_commands.describe(
-        min_age_days="Minimum account age in days (Set to 0 to disable)"
-    )
+        try:
+            await channel.set_permissions(everyone, overwrite=overwrite, reason=f"Lockdown turned {state} by {interaction.user}")
+        except discord.HTTPException as e:
+            if locking:
+                await db.async_remove_lockdown(channel.id)
+            await interaction.followup.send(f"❌ I couldn't change that channel's permissions: {e}", ephemeral=True)
+            return
+
+        if locking:
+            title, color = "🔒 Channel Locked", discord.Color.red()
+            description = "Staff have locked this channel for now. Members can't send messages until it is unlocked."
+            reply = f"🔒 {channel.mention} is locked. Unlock it with `/lockdown state:Off`."
+        else:
+            await db.async_remove_lockdown(channel.id)
+            title, color = "🔓 Channel Unlocked", discord.Color.green()
+            description = "You can talk here again."
+            reply = f"🔓 {channel.mention} is back to how it was before."
+        await interaction.followup.send(reply, ephemeral=True)
+        await log_mod_action(interaction, title, Channel=channel.mention)
+        # The lockdown itself may stop the bot from posting here
+        await try_send(channel, embed=discord.Embed(title=title, description=description, color=color))
+
+    @app_commands.command(name="joinshield", description="Kicks new members whose Discord account is too new.")
+    @app_commands.describe(min_age_days="How many days old an account must be to join. 0 turns this off")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
-    async def joinshield(self, interaction: discord.Interaction, min_age_days: int):
-        if min_age_days < 0:
-            await interaction.response.send_message("❌ Minimum age must be 0 or higher.", ephemeral=True)
-            return
-
-        guild_id = interaction.guild_id
+    async def joinshield(self, interaction: discord.Interaction, min_age_days: app_commands.Range[int, 0, 3650]):
         if min_age_days == 0:
-            self.bot.joinshield_settings.pop(guild_id, None)
-            await self.bot.db.async_set_joinshield(guild_id, 0)
-            await interaction.response.send_message("🛡️ **Join Shield**: Disabled for this server.", ephemeral=True)
+            await self.bot.clear_value("joinshield_settings", interaction.guild_id)
+            await interaction.response.send_message("🛡️ Join Shield is **off**.", ephemeral=True)
         else:
-            self.bot.joinshield_settings[guild_id] = min_age_days
-            await self.bot.db.async_set_joinshield(guild_id, min_age_days)
-            await interaction.response.send_message(f"🛡️ **Join Shield**: Active. Accounts must be at least **{min_age_days}** days old to join.", ephemeral=True)
+            await self.bot.set_value("joinshield_settings", interaction.guild_id, min_age_days)
+            await interaction.response.send_message(
+                f"🛡️ Join Shield is **on**. Accounts newer than **{min_age_days} day(s)** will be kicked when they join.", ephemeral=True
+            )
+        await log_mod_action(interaction, "🛡️ Join Shield Changed", Minimum_Account_Age=f"{min_age_days} days" if min_age_days else "Off")
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         guild = member.guild
-        min_days = self.bot.joinshield_settings.get(guild.id, 0)
-        
-        if min_days <= 0:
-            return  # Joinshield is disabled
-            
-        # Calculate account age
-        account_age_days = (discord.utils.utcnow() - member.created_at).days
-        
-        if account_age_days < min_days:
-            # 1. Direct Message Warning
-            warning_text = (
-                f"❌ You have been kicked from **{guild.name}** because your Discord account is too new.\n"
-                f"This server requires accounts to be at least **{min_days} days old** to prevent raids.\n"
-                f"Your account is currently **{account_age_days} days old**. You may join again once your account meets the threshold."
-            )
-            try:
-                await member.send(warning_text)
-            except discord.HTTPException:
-                pass  # Ignore if DMs are closed
-                
-            # 2. Kick Member
-            try:
-                await member.kick(reason=f"Joinshield: Account age ({account_age_days}d) below threshold ({min_days}d).")
-                
-                # 3. Log incident to logging channel or system channel
-                log_embed = discord.Embed(
-                    title="🛡️ Join Shield Triggered",
-                    description=f"**User**: {member.mention} ({member} / ID: {member.id})\n**Account Age**: `{account_age_days}` days\n**Required Age**: `{min_days}` days\n**Action**: Automatically kicked.",
-                    color=discord.Color.orange()
-                )
-                log_embed.set_footer(text="Join Shield Defense Active")
-                
-                log_channel = self.bot.get_log_channel(guild)
-                if log_channel:
-                    await log_channel.send(embed=log_embed)
-            except discord.Forbidden:
-                print(f"❌ Join Shield: Bot failed to kick {member} due to missing permissions.")
+        min_days = self.bot.joinshield_settings.get(guild.id) or 0
+        if member.bot or min_days <= 0:
+            return  # Bots can only be added by staff
+        age = (discord.utils.utcnow() - member.created_at).days
+        if age >= min_days:
+            return
+
+        # Tell them before kicking; the bot can't message them once they've left
+        await try_send(
+            member,
+            f"👋 **{guild.name}** only lets in Discord accounts that are at least **{min_days} days old**, to prevent raids. "
+            f"Yours is **{age} days old**, so you were removed. You can join again once it's old enough."
+        )
+        embed = discord.Embed(title="🛡️ Join Shield", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
+        embed.add_field(name="User", value=user_label(member), inline=False)
+        embed.add_field(name="Account Age", value=f"{age} days (minimum {min_days})", inline=False)
+        try:
+            await member.kick(reason=f"Join Shield: account is {age} days old, minimum is {min_days}")
+            embed.add_field(name="Result", value="✅ Kicked", inline=False)
+        except discord.HTTPException as e:
+            log.warning("Join Shield could not kick %s in %s: %s", member, guild.name, e)
+            embed.add_field(name="Result", value="❌ I couldn't kick them. Check my **Kick Members** permission.", inline=False)
+        await send_log(self.bot, guild, embed)
 
 async def setup(bot):
     await bot.add_cog(ProtectionCog(bot))

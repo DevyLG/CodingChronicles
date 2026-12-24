@@ -1,353 +1,367 @@
 import asyncio
+import hashlib
 import json
+import logging
+import os
+import sys
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-import os
 from dotenv import load_dotenv
+
+from cogs.utils import explain_error, respond
 from db_manager import DatabaseManager
+
+log = logging.getLogger("bot")
 
 # --- Configuration & Environment ---
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(BASE_DIR, "bot_data.json")
-NAMES_FILE = os.path.join(BASE_DIR, "names.json")
+COGS_DIR = os.path.join(BASE_DIR, "cogs")
 SIEGE_FILE = os.path.join(BASE_DIR, "siege_data.json")
+SIEGE_POOLS = ("attack_strats", "defense_strats", "general_strats", "attack_ops", "defense_ops")
 
-load_dotenv()
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 DISCORD_TOKEN = os.getenv('DISCORD_TOKEN')
+if not DISCORD_TOKEN:
+    raise RuntimeError("CRITICAL: DISCORD_TOKEN environment variable is missing.")
 
 try:
     DEV_ID = int(os.getenv('DEV_ID', 445681610965123082))
 except ValueError:
     DEV_ID = 445681610965123082
 
+
+class BotCommandTree(app_commands.CommandTree):
+    """Blocks muted members from speaking through slash commands, and explains command errors."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        bot = interaction.client
+        if not interaction.guild_id or not bot.is_muted(interaction.guild_id, interaction.user.id):
+            return True
+        # Staff stay exempt so an owner or bot admin can never be locked out of /unmute
+        if bot.is_allowed(interaction):
+            return True
+        if interaction.type is discord.InteractionType.application_command:
+            await interaction.response.send_message("🤐 You are muted in this server and cannot use commands here.", ephemeral=True)
+        return False
+
+    async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        original = getattr(error, "original", error)
+        if isinstance(error, app_commands.CheckFailure):
+            message = "❌ You don't have permission to use this command."
+        elif isinstance(error, app_commands.TransformerError):
+            message = f"❌ `{error.value}` isn't a valid value for that option."
+        elif isinstance(error, (app_commands.CommandSignatureMismatch, app_commands.CommandNotFound)):
+            message = "🔄 This command was just updated. Restart Discord (Ctrl+R) and try again."
+        else:
+            name = interaction.command.qualified_name if interaction.command else "unknown"
+            log.error("Error in /%s (server %s)", name, interaction.guild_id, exc_info=original)
+            message = explain_error(original)
+        await respond(interaction, message)
+
+
 class MyBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.db = DatabaseManager()
-        
-        # --- Application State ---
-        self.spam_move_tasks = {}
-        
-        self.voicebanned_members = set()
-        self.reddit_mode_channels = set()
-        self.smash_or_pass_channels = set()
-        self.bot_admins = {}
-        self.muted_members = set()
-        
-        self.disabled_name_enforcements = set() 
-        self.enabled_name_enforcements = set()  
-        self.enforced_names = {}                
-        self.name_enforced_guilds = set()
-        self.name_enforcement_on = False        
-        self.honeypot_channels = {}
-        self.honeypot_log_channels = {}
-        self.joinshield_settings = {}
-        self.blocked_words = {}
-        self.mod_log_channels = {}
-        self.filter_exempt_roles = {}
-        self.filter_exempt_channels = {}
-        self.ticket_staff_roles = {}
-        self.autoroles = {}
-        self.temp_generators = set()
-        
-        # Externalized Payload Data (Loaded via JSON)
-        self.attack_strats = []
-        self.defense_strats = []
-        self.general_strats = []
-        self.attack_ops = []
-        self.defense_ops = []
-        
         self.dev_id = DEV_ID
+        self.failed_extensions: list[str] = []
+        self.sync_task: asyncio.Task | None = None
+
+        # --- Settings kept in memory (see the tables at the top of db_manager.py) ---
+        # Change these with add_to / remove_from / set_value / clear_value / set_flag so they are saved too.
+        self.bot_admins: dict[int, set[int]] = {}
+        self.muted_members: dict[int, set[int]] = {}
+        self.voicebanned_members: dict[int, set[int]] = {}
+        self.pending_voice_unmutes: dict[int, set[int]] = {}
+        self.blocked_words: dict[int, set[str]] = {}
+        self.filter_exempt_roles: dict[int, set[int]] = {}
+        self.filter_exempt_channels: dict[int, set[int]] = {}
+        self.ticket_staff_roles: dict[int, set[int]] = {}
+        self.autoroles: dict[int, set[int]] = {}
+
+        self.honeypot_channels: dict[int, int] = {}
+        self.honeypot_log_channels: dict[int, int] = {}
+        self.mod_log_channels: dict[int, int] = {}
+        self.joinshield_settings: dict[int, int] = {}
+        self.audit_log_enabled: dict[int, int] = {}
+        self.welcome_settings: dict[int, dict] = {}
+
+        self.antispam_guilds: set[int] = set()
+        self.invite_block_guilds: set[int] = set()
+        self.name_enforced_guilds: set[int] = set()
+        self.name_enforce_all_guilds: set[int] = set()
+        self.enforced_names: dict[int, dict[int, tuple[str, str]]] = {}  # {guild: {user: (nickname, state)}}
+
+        self.reddit_mode_channels: set[int] = set()
+        self.smash_or_pass_channels: set[int] = set()
+        self.temp_generators: set[int] = set()
+
+        # Messages with a role menu, giveaway or poll, so other deletions don't need the database
+        self.tracked_messages: set[int] = set()
+
+        # --- Not saved ---
+        self.spam_move_tasks: dict[tuple[int, int], asyncio.Task] = {}
+
+        # Siege pools, loaded from siege_data.json
+        self.attack_strats: list[str] = []
+        self.defense_strats: list[str] = []
+        self.general_strats: list[str] = []
+        self.attack_ops: list[str] = []
+        self.defense_ops: list[str] = []
+
+    # --- Startup ---
 
     async def setup_hook(self):
-        # Initialize SQLite tables
         await self.db.init_db()
-        
-        # Load persistence data
         await self.load_data()
         await self.load_siege_data()
-        
-        # Load extensions (Cogs)
-        cogs_dir = os.path.join(BASE_DIR, "cogs")
-        if not os.path.exists(cogs_dir):
-            os.makedirs(cogs_dir)
-            
-        for filename in os.listdir(cogs_dir):
-            if filename.endswith('.py') and filename != 'utils.py':
-                try:
-                    await self.load_extension(f'cogs.{filename[:-3]}')
-                    print(f"Loaded extension: {filename}")
-                except Exception as e:
-                    print(f"Failed to load extension {filename}: {e}")
+        await self.load_cogs()
+        await self.register_persistent_views()
+        # In the background: Discord can make command updates wait
+        self.sync_task = asyncio.create_task(self.sync_commands())
 
-        # Register persistent views
-        try:
+    async def load_cogs(self):
+        for filename in sorted(os.listdir(COGS_DIR)):
+            if not filename.endswith('.py') or filename == 'utils.py':
+                continue
+            try:
+                await self.load_extension(f'cogs.{filename[:-3]}')
+            except Exception:
+                self.failed_extensions.append(filename)
+                log.exception("Failed to load %s", filename)
+        log.info("Loaded %d features%s", len(self.cogs), f"; FAILED: {', '.join(self.failed_extensions)}" if self.failed_extensions else "")
+
+    async def register_persistent_views(self):
+        """Reconnects buttons and menus on messages sent before the restart."""
+        async def giveaways():
             from cogs.giveaways import GiveawayView
-            active_giveaways = await self.db.async_load_active_giveaways()
-            for giveaway in active_giveaways:
-                giveaway_id = giveaway[0]
-                self.add_view(GiveawayView(giveaway_id))
-                print(f"Registered persistent GiveawayView for giveaway_id: {giveaway_id}")
-        except Exception as e:
-            print(f"Failed to register persistent GiveawayViews: {e}")
-            
-        try:
+            for giveaway in await self.db.async_load_active_giveaways():
+                self.add_view(GiveawayView(giveaway[0]))
+
+        async def role_menus():
             from cogs.roles import RoleMenuView
-            menus = await self.db.async_load_all_role_menus()
-            for menu in menus:
-                options = menu["options"]
+            for options in (await self.db.async_load_all_role_menus()).values():
                 self.add_view(RoleMenuView(options))
-                print(f"Registered persistent RoleMenuView for message_id: {menu['message_id']}")
-        except Exception as e:
-            print(f"Failed to register persistent RoleMenuViews: {e}")
-            
-        try:
+
+        async def polls():
+            from cogs.polls import PollView
+            for message_id, question, options_json in await self.db.async_load_all_polls():
+                self.add_view(PollView(message_id, question, json.loads(options_json)))
+
+        async def tickets():
             from cogs.tickets import TicketWelcomeView
             self.add_view(TicketWelcomeView())
-            print("Registered persistent TicketWelcomeView")
-        except Exception as e:
-            print(f"Failed to register persistent TicketWelcomeView: {e}")
 
-        try:
+        async def siege_roulette():
             from cogs.siegeroulette import SiegeRouletteView
             self.add_view(SiegeRouletteView(self))
-            print("Registered persistent SiegeRouletteView")
-        except Exception as e:
-            print(f"Failed to register persistent SiegeRouletteView: {e}")
 
-    # --- Data Persistence Handlers (SQLite-backed) ---
+        async def temp_voice():
+            from cogs.tempvoice import TempVoiceControlView
+            self.add_view(TempVoiceControlView())
+
+        async def tournaments():
+            from cogs.tournament import TournamentButton, TournamentSelect
+            self.add_dynamic_items(TournamentButton, TournamentSelect)
+
+        for register in (giveaways, role_menus, polls, tickets, siege_roulette, temp_voice, tournaments):
+            try:
+                await register()
+            except Exception:
+                log.exception("Buttons for %s won't work until the next restart", register.__name__)
+
+    async def sync_commands(self, force: bool = False) -> int | None:
+        """Sends slash commands to Discord if they changed since the last time. Returns how many, or None if skipped."""
+        if self.failed_extensions and not force:
+            log.warning("Not updating slash commands, because that would remove the ones that failed to load")
+            return None
+        try:
+            payload = sorted((c.to_dict(self.tree) for c in self.tree.get_commands()), key=lambda c: (c["name"], c.get("type", 1)))
+            fingerprint = hashlib.sha256(json.dumps([self.application_id, payload], sort_keys=True).encode()).hexdigest()
+            if not force and fingerprint == await self.db.async_get_setting("synced_commands"):
+                return None
+            synced = await self.tree.sync()
+            await self.db.async_set_setting("synced_commands", fingerprint)
+            log.info("Updated %d slash commands on Discord", len(synced))
+            return len(synced)
+        except Exception:
+            if force:
+                raise
+            log.exception("Could not update slash commands; use !sync to try again")
+            return None
+
     async def load_data(self):
-        data = await self.db.get_all_data()
-        
-        self.bot_admins = data["bot_admins"]
-        self.voicebanned_members = data["voicebanned_members"]
-        self.muted_members = data["muted_members"]
-        self.reddit_mode_channels = data["reddit_mode_channels"]
-        self.smash_or_pass_channels = data["smash_or_pass_channels"]
-        self.name_enforced_guilds = data["name_enforced_guilds"]
-        self.enforced_names = data["enforced_names"]
-        self.enabled_name_enforcements = data["enabled_name_enforcements"]
-        self.disabled_name_enforcements = data["disabled_name_enforcements"]
-        self.honeypot_channels = data["honeypot_channels"]
-        self.honeypot_log_channels = data["honeypot_log_channels"]
-        self.name_enforcement_on = data["name_enforcement_on"]
-        self.joinshield_settings = data["joinshield_settings"]
-        self.blocked_words = data["blocked_words"]
-        self.mod_log_channels = data.get("mod_log_channels", {})
-        self.filter_exempt_roles = data.get("filter_exempt_roles", {})
-        self.filter_exempt_channels = data.get("filter_exempt_channels", {})
-        self.ticket_staff_roles = data.get("ticket_staff_roles", {})
-        self.autoroles = data.get("autoroles", {})
-        self.temp_generators = data.get("temp_generators", set())
-
-    async def save_data(self):
-        import sqlite3
-        def _save():
-            conn = sqlite3.connect(self.db.db_path)
-            cursor = conn.cursor()
-            cursor.execute("BEGIN TRANSACTION")
-            try:
-                # Save admins
-                cursor.execute("DELETE FROM bot_admins")
-                for guild_id, user_ids in self.bot_admins.items():
-                    for user_id in user_ids:
-                        cursor.execute("INSERT INTO bot_admins (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id))
-                        
-                # Save voicebanned
-                cursor.execute("DELETE FROM voicebanned_members")
-                for user_id in self.voicebanned_members:
-                    cursor.execute("INSERT INTO voicebanned_members (user_id) VALUES (?)", (user_id,))
-                    
-                # Save muted
-                cursor.execute("DELETE FROM muted_members")
-                for user_id in self.muted_members:
-                    cursor.execute("INSERT INTO muted_members (user_id) VALUES (?)", (user_id,))
-                    
-                # Save reddit and smash_or_pass channels
-                cursor.execute("DELETE FROM channel_toggles")
-                for chan_id in self.reddit_mode_channels:
-                    cursor.execute("INSERT OR REPLACE INTO channel_toggles (channel_id, mode) VALUES (?, 'reddit')", (chan_id,))
-                for chan_id in self.smash_or_pass_channels:
-                    cursor.execute("INSERT OR REPLACE INTO channel_toggles (channel_id, mode) VALUES (?, 'smash_or_pass')", (chan_id,))
-                    
-                # Save name enforced guilds
-                cursor.execute("DELETE FROM name_enforced_guilds")
-                for guild_id in self.name_enforced_guilds:
-                    cursor.execute("INSERT INTO name_enforced_guilds (guild_id) VALUES (?)", (guild_id,))
-                    
-                # (Name enforcement states enabled/disabled are consolidated and saved in save_names)
-                    
-                # Save honeypot channels
-                cursor.execute("DELETE FROM honeypot_channels")
-                for guild_id, chan_id in self.honeypot_channels.items():
-                    cursor.execute("INSERT INTO honeypot_channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, chan_id))
-                    
-                # Save honeypot log channels
-                cursor.execute("DELETE FROM honeypot_log_channels")
-                for guild_id, chan_id in self.honeypot_log_channels.items():
-                    cursor.execute("INSERT INTO honeypot_log_channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, chan_id))
-                    
-                # Save global settings
-                cursor.execute("INSERT OR REPLACE INTO global_settings (key, value) VALUES ('name_enforcement_on', ?)", ('1' if self.name_enforcement_on else '0',))
-                
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                print(f"Failed to save state to SQLite: {e}")
-            finally:
-                conn.close()
-                
-        await asyncio.to_thread(_save)
-
-    async def save_names(self):
-        import sqlite3
-        def _save():
-            conn = sqlite3.connect(self.db.db_path)
-            cursor = conn.cursor()
-            cursor.execute("BEGIN TRANSACTION")
-            try:
-                cursor.execute("DELETE FROM enforced_names")
-                for user_id, nickname in self.enforced_names.items():
-                    state = 'default'
-                    if user_id in self.enabled_name_enforcements:
-                        state = 'enabled'
-                    elif user_id in self.disabled_name_enforcements:
-                        state = 'disabled'
-                    cursor.execute("INSERT INTO enforced_names (user_id, nickname, enforcement_state) VALUES (?, ?, ?)", (user_id, nickname, state))
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                print(f"Failed to save names to SQLite: {e}")
-            finally:
-                conn.close()
-                
-        await asyncio.to_thread(_save)
+        for name, value in (await self.db.get_all_data()).items():
+            setattr(self, name, value)
 
     async def load_siege_data(self):
         def _load():
             try:
-                with open(SIEGE_FILE, 'r') as f:
+                with open(SIEGE_FILE, 'r', encoding='utf-8') as f:
                     return json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError):
-                print(f"Warning: {SIEGE_FILE} missing or corrupted. Pools initialized empty.")
+            except (OSError, json.JSONDecodeError):
+                log.exception("Could not read %s; Siege Roulette has nothing to pick from", SIEGE_FILE)
                 return {}
-                
+
         data = await asyncio.to_thread(_load)
-        self.attack_strats = data.get("attack_strats", [])
-        self.defense_strats = data.get("defense_strats", [])
-        self.general_strats = data.get("general_strats", [])
-        self.attack_ops = data.get("attack_ops", [])
-        self.defense_ops = data.get("defense_ops", [])
+        for pool in SIEGE_POOLS:
+            setattr(self, pool, data.get(pool, []))
+
+    # --- Changing saved settings (database first, then memory) ---
+
+    async def add_to(self, name: str, guild_id: int, value):
+        await self.db.async_add_to_set(name, guild_id, value)
+        getattr(self, name).setdefault(guild_id, set()).add(value)
+
+    async def remove_from(self, name: str, guild_id: int, value) -> bool:
+        """Returns whether the value was there."""
+        await self.db.async_remove_from_set(name, guild_id, value)
+        values = getattr(self, name).get(guild_id, set())
+        found = value in values
+        values.discard(value)
+        return found
+
+    def has(self, name: str, guild_id: int, value) -> bool:
+        return value in getattr(self, name).get(guild_id, ())
+
+    async def set_value(self, name: str, guild_id: int, value):
+        await self.db.async_set_value(name, guild_id, value)
+        getattr(self, name)[guild_id] = value
+
+    async def clear_value(self, name: str, guild_id: int) -> bool:
+        """Returns whether there was a value."""
+        await self.db.async_clear_value(name, guild_id)
+        return getattr(self, name).pop(guild_id, None) is not None
+
+    async def set_flag(self, name: str, guild_id: int, enabled: bool):
+        await self.db.async_set_flag(name, guild_id, enabled)
+        (getattr(self, name).add if enabled else getattr(self, name).discard)(guild_id)
+
+    async def toggle_channel_mode(self, name: str, channel_id: int) -> bool:
+        """Returns whether the mode is on now."""
+        channels = getattr(self, name)
+        enabled = channel_id not in channels
+        await self.db.async_set_channel_mode(name, channel_id, enabled)
+        (channels.add if enabled else channels.discard)(channel_id)
+        return enabled
+
+    # --- Shared checks ---
 
     def is_allowed(self, interaction: discord.Interaction) -> bool:
-        """Authorization check for restricted administrative commands."""
-        if interaction.user.id == self.dev_id: return True
-        if interaction.guild:
-            if interaction.user.id == interaction.guild.owner_id: return True
-            guild_admins = self.bot_admins.get(interaction.guild.id, set())
-            if interaction.user.id in guild_admins: return True
-        return False
+        """Whether the user is the developer, the server owner or a bot admin of this server."""
+        if interaction.user.id == self.dev_id:
+            return True
+        if not interaction.guild:
+            return False
+        return interaction.user.id == interaction.guild.owner_id or self.has("bot_admins", interaction.guild.id, interaction.user.id)
 
-    def get_log_channel(self, guild: discord.Guild) -> discord.TextChannel:
-        """Returns the configured log channel (custom mod log -> honeypot log -> system channel -> None)."""
+    def is_muted(self, guild_id: int, user_id: int) -> bool:
+        return self.has("muted_members", guild_id, user_id)
+
+    def get_log_channel(self, guild: discord.Guild) -> discord.TextChannel | None:
+        """Returns the configured log channel (custom mod log -> honeypot log -> None).
+
+        Never falls back to the system channel: it is usually public, and logs contain private content.
+        """
         if not guild:
             return None
-        # Try custom mod log first
-        log_chan_id = self.mod_log_channels.get(guild.id)
-        if log_chan_id:
-            chan = guild.get_channel(log_chan_id)
-            if chan:
-                return chan
-        # Fallback to honeypot log
-        log_chan_id = self.honeypot_log_channels.get(guild.id)
-        if log_chan_id:
-            chan = guild.get_channel(log_chan_id)
-            if chan:
-                return chan
-        # Fallback to system channel
-        return guild.system_channel
+        for channels in (self.mod_log_channels, self.honeypot_log_channels):
+            channel_id = channels.get(guild.id)
+            channel = guild.get_channel(channel_id) if channel_id else None
+            if channel:
+                return channel
+        return None
 
-intents = discord.Intents.all()
-bot = MyBot(command_prefix="!", intents=intents)
+
+bot = MyBot(
+    command_prefix="!",
+    intents=discord.Intents.all(),
+    tree_cls=BotCommandTree,
+    help_command=None,
+    activity=discord.Game(name="/help")
+)
 
 # --- Event Listeners ---
 
 @bot.event
 async def on_ready():
-    os.system('cls' if os.name == 'nt' else 'clear')
-    print("=====================================================")
-    print(f"Client Authenticated: {bot.user}")
-    print(f"Loaded Admin Guilds: {len(bot.bot_admins)}")
-    print(f"Loaded Enforced Names: {len(bot.enforced_names)}")
-    print("=====================================================")
-    
-    await bot.change_presence(activity=discord.Game(name="/help"))
+    log.info("Logged in as %s, in %d server(s)", bot.user, len(bot.guilds))
 
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.CheckFailure):
-        await interaction.response.send_message('Authorization failed.', ephemeral=True)
-    elif isinstance(error, app_commands.TransformerError):
-         await interaction.response.send_message('Invalid parameter type.', ephemeral=True)
-    else:
-        await interaction.response.send_message('An unhandled exception occurred.', ephemeral=True)
-        print(f"Unhandled app command error: {error}")
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    # Other bots share the ! prefix, and the developer commands should stay unnoticed
+    if not isinstance(error, (commands.CommandNotFound, commands.CheckFailure)):
+        log.error("Error in !%s", ctx.command, exc_info=getattr(error, "original", error))
 
 @bot.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
-    """Clean up role menus and giveaways from the database when their messages are deleted."""
-    import sqlite3
-    db_path = bot.db.db_path
-    def _cleanup():
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM role_menus WHERE message_id = ?", (payload.message_id,))
-        cursor.execute("DELETE FROM role_menu_options WHERE message_id = ?", (payload.message_id,))
-        cursor.execute("DELETE FROM giveaways WHERE message_id = ?", (payload.message_id,))
-        conn.commit()
-        conn.close()
-    await asyncio.to_thread(_cleanup)
+    await forget_messages({payload.message_id})
 
 @bot.event
 async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
-    """Clean up role menus and giveaways from the database when messages are bulk deleted."""
-    import sqlite3
-    db_path = bot.db.db_path
-    def _cleanup():
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        for msg_id in payload.message_ids:
-            cursor.execute("DELETE FROM role_menus WHERE message_id = ?", (msg_id,))
-            cursor.execute("DELETE FROM role_menu_options WHERE message_id = ?", (msg_id,))
-            cursor.execute("DELETE FROM giveaways WHERE message_id = ?", (msg_id,))
-        conn.commit()
-        conn.close()
-    await asyncio.to_thread(_cleanup)
+    await forget_messages(payload.message_ids)
 
-# --- Text Commands ---
+async def forget_messages(message_ids: set[int]):
+    """Cleans up role menus, giveaways and polls whose messages were deleted."""
+    tracked = bot.tracked_messages & message_ids
+    if tracked:
+        await bot.db.async_forget_messages(tracked)
+        bot.tracked_messages -= tracked
 
-@bot.command()
-@commands.is_owner()
-async def sync(ctx):
-    """Owner command to sync slash command tree manually."""
+@bot.event
+async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
+    """Cleans up after channels that are deleted by hand, so nothing keeps pointing at them."""
+    await bot.db.async_forget_channel(channel.id)
+    for channels in (bot.temp_generators, bot.reddit_mode_channels, bot.smash_or_pass_channels, bot.filter_exempt_channels.get(channel.guild.id, set())):
+        channels.discard(channel.id)
+
+# --- Developer Text Commands ---
+# Slash commands update themselves at startup; these are for doing it by hand.
+
+def is_developer():
+    async def predicate(ctx: commands.Context) -> bool:
+        return ctx.author.id == bot.dev_id or await bot.is_owner(ctx.author)
+    return commands.check(predicate)
+
+@bot.command(aliases=["dev_sync"])
+@is_developer()
+async def sync(ctx: commands.Context):
+    """Updates slash commands everywhere."""
     try:
-        synced = await bot.tree.sync()
-        await ctx.send(f"✅ Synced {len(synced)} global command(s).")
+        await ctx.send(f"✅ Updated {await bot.sync_commands(force=True)} commands everywhere. Restart Discord (Ctrl+R) if you don't see them.")
     except Exception as e:
-        await ctx.send(f"❌ Failed to sync command tree: {e}")
+        await ctx.send(f"❌ Failed to update commands: {e}")
+
+@bot.command(aliases=["dev_testsync"])
+@is_developer()
+@commands.guild_only()
+async def testsync(ctx: commands.Context):
+    """Copies slash commands to this server only. They show up twice until !unsync."""
+    try:
+        bot.tree.copy_global_to(guild=ctx.guild)
+        synced = await bot.tree.sync(guild=ctx.guild)
+        await ctx.send(f"⚡ Copied {len(synced)} commands to **{ctx.guild.name}**. Use `!unsync` to remove the copies.")
+    except Exception as e:
+        await ctx.send(f"❌ Failed to copy commands: {e}")
 
 @bot.command()
-async def dev_sync(ctx):
-    """Fallback dev-only sync command (if bot.is_owner() check fails)."""
-    if ctx.author.id == bot.dev_id:
-        try:
-            synced = await bot.tree.sync()
-            await ctx.send(f"✅ Synced {len(synced)} global command(s).")
-        except Exception as e:
-            await ctx.send(f"❌ Failed to sync: {e}")
+@is_developer()
+@commands.guild_only()
+async def unsync(ctx: commands.Context):
+    """Removes this server's own copies of the slash commands."""
+    try:
+        bot.tree.clear_commands(guild=ctx.guild)
+        await bot.tree.sync(guild=ctx.guild)
+        await ctx.send("🧹 Removed this server's command copies. The normal commands still work.")
+    except Exception as e:
+        await ctx.send(f"❌ Failed to remove the copies: {e}")
 
 # Run the Bot
 if __name__ == "__main__":
-    bot.run(DISCORD_TOKEN)
+    # Names with emoji must never crash logging on consoles that can't show them
+    sys.stdout.reconfigure(errors="backslashreplace")
+    discord.utils.setup_logging(handler=logging.StreamHandler(sys.stdout), root=True)
+    bot.run(DISCORD_TOKEN, log_handler=None)

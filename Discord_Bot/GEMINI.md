@@ -1,0 +1,46 @@
+# Discord Bot Architecture & Coding Rules
+
+## 1. Core Stack & Environment
+- **Language & Library**: Python 3.12+ using `discord.py` v2.7.1 (`discord.ext.commands` and `discord.app_commands`).
+- **Hosting**: Deployed via CubeCoders AMP (`DevysPython` template) across Windows and Linux.
+- **Cross-Platform Constraint**: NEVER add Windows-only dependencies (e.g., `pywin32`, `pyinstaller`) to `requirements.txt`. Always use `os.path.join` paired with `BASE_DIR = os.path.dirname(os.path.abspath(__file__))` for file paths.
+- **No Backup Clutter**: Modify files in place. NEVER create `.bak` files or leave temporary scratch scripts in the repository.
+
+## 2. Database & State Management (`db_manager.py` & `main.py`)
+- **Single Source of Truth**: All SQLite logic must live inside `DatabaseManager` in `db_manager.py`. Never call `sqlite3.connect()` directly inside a Cog or `main.py`.
+- **Non-Blocking I/O**: All database calls from Cogs or async events MUST use `async_*` wrapper methods on `self.bot.db`.
+  - **Writes**: Use `self._write(sql, params)` for one statement, or `self._transact(work)` for several that must succeed or fail together. Both take the write lock, run off the event loop and roll back on errors.
+  - **Reads**: Use `self._fetch(...)` or `self._fetch_one(...)`.
+- **In-Memory Settings**: Settings kept in memory are listed in the tables at the top of `db_manager.py`. Change them only through `bot.add_to`, `remove_from`, `set_value`, `clear_value`, `set_flag` or `toggle_channel_mode`, which update the database and memory together.
+- **Multi-Tenant Scoping**: Every server-specific table and in-memory cache on `MyBot` (`self.bot.<cache>`) MUST be scoped by `guild_id` (e.g., `dict[int, set[int]]` or `PRIMARY KEY (guild_id, ...)`), never global flat sets.
+- **Schema Migrations**: Add new tables to `SCHEMA` with `CREATE TABLE IF NOT EXISTS`. Add new columns to existing tables in `_migrate()` with `add_column(...)`.
+- **JSON Persistence**: If external JSON files (like `siege_data.json`) are modified, writes must be atomic using `tempfile.NamedTemporaryFile` + `os.replace()` protected by an `asyncio.Lock()`.
+
+## 3. Slash Commands & Permissions (`cogs/`)
+- **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Do not put `utils.py` logic into a Cog class.
+- **Context Decorators**: Every `@app_commands.command` MUST explicitly declare install and context scopes:
+  - **Server/Moderation commands**:
+    `@app_commands.allowed_installs(guilds=True, users=False)`
+    `@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)`
+  - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/siegeroulette dashboard`):
+    `@app_commands.allowed_installs(guilds=True, users=True)`
+    `@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)`
+- **Authorization**: Restricted commands must use `@check_is_allowed()` from `cogs.utils` (which validates `bot.dev_id`, `guild.owner_id`, or `bot.bot_admins`), or `@check_is_owner()`, `@check_is_server_admin()` or `@check_is_dev()`. Use checks instead of `if` statements in the command, because `/help` uses them to decide what to show.
+- **Role Hierarchy Safety**: Any command or button that assigns/removes roles MUST verify:
+  1. `not role.is_default() and not role.managed and not role.permissions.administrator`
+  2. `role < interaction.guild.me.top_role`
+  3. `interaction.user.id == interaction.guild.owner_id or role < interaction.user.top_role`
+
+## 4. UI Views, Modals & Background Tasks
+- **Persistent Views**: Any `discord.ui.View` meant to survive bot restarts must set `super().__init__(timeout=None)`, define explicit `custom_id` strings on all buttons, and be registered in `MyBot.register_persistent_views()` in `main.py`. Never change the `custom_id` of an existing button, or old messages stop working.
+- **Interaction Timeouts**: If a command or button callback performs database writes, file I/O, or multiple API calls, call `await interaction.response.defer(ephemeral=True)` first and reply via `await interaction.followup.send(...)`.
+- **Mention Safety**: Whenever sending user-supplied text to a channel, explicitly restrict pings using `discord.AllowedMentions(everyone=False, roles=False)` unless explicitly authorized.
+- **Errors**: Use `SafeView` and `SafeModal` from `cogs.utils` so users get an answer when something breaks.
+- **Background Loops**: Any `@tasks.loop` inside a Cog must be started in `cog_load()`, cancelled in `cog_unload()`, and include a `@<loop>.before_loop` awaiting `self.bot.wait_until_ready()`.
+
+## 5. Documentation & Housekeeping
+- **Help Command Sync**: `/help` is built from the commands' own descriptions, so write those in plain language. Only a new cog needs adding to `HELP_CATEGORIES` in `cogs/general.py`.
+- **Backups**: `cogs/backups.py` saves a daily copy of the database in `backups/` and keeps the latest 7. Never commit that folder.
+- **Mod Logging**: Use `log_mod_action(...)` for staff actions and `send_log(...)` for automatic alerts, both from `cogs.utils`.
+- **Console Output**: Use `logging.getLogger("bot.<feature>")`, never `print()`.
+- **Shared Helpers**: Parse durations, colors and name lists with the helpers in `cogs/utils.py`.

@@ -1,170 +1,109 @@
+import logging
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.utils import check_is_server_admin, log_mod_action, try_send
+
+log = logging.getLogger("bot.honeypot")
+
+REPEAT_SECONDS = 30
 
 class HoneypotCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.banning_in_progress = set()
+        self.recently_caught: dict[tuple[int, int], float] = {}
 
-    @app_commands.command(name="honeypot", description="Sets up a honeypot channel to catch and ban self-bots/raiders.")
-    @app_commands.describe(channel="The channel to set as a honeypot")
+    @app_commands.command(name="honeypot", description="Bans anyone who posts in a trap channel, to catch spam bots.")
+    @app_commands.describe(channel="The trap channel. Everyone who isn't an administrator gets banned for posting here")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @app_commands.default_permissions(administrator=True)
+    @check_is_server_admin()
     async def honeypot(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        # Ensure only Server Administrators, Owner, or Developer can execute
-        if not (interaction.user.guild_permissions.administrator or interaction.user.id == interaction.guild.owner_id or interaction.user.id == self.bot.dev_id):
-            await interaction.response.send_message("❌ Authorization failed: Administrator permissions required.", ephemeral=True)
-            return
-
-        self.bot.honeypot_channels[interaction.guild_id] = channel.id
-        await self.bot.save_data()
-
-        # Stylized warning message
-        warning_text = (
-            "⚠️ WARNING: This is a Honeypot channel. DO NOT message in here. "
-            "If you type a message in this channel, your account will be automatically banned "
-            "and your message history from the past 24 hours will be purged server-wide. "
-            "If you are a human and did this by mistake, contact an Admin to appeal. "
-            "Repeat offenders will remain banned permanently."
-        )
+        await interaction.response.defer(ephemeral=True)
+        await self.bot.set_value("honeypot_channels", interaction.guild_id, channel.id)
 
         embed = discord.Embed(
-            title="🚨 SECURITY WARNING: HONEYPOT ZONE",
-            description=warning_text,
+            title="🚨 DO NOT POST IN THIS CHANNEL",
+            description=(
+                "This channel is a trap for spam bots. If you post anything here, **you will be banned automatically** "
+                "and your messages from the past 24 hours will be deleted from the whole server.\n\n"
+                "If that happened to you by mistake, contact an admin to appeal."
+            ),
             color=discord.Color.red()
         )
-        embed.set_footer(text="Automated Defense Protocol Active")
+        posted = await try_send(channel, embed=embed)
+        notes = [f"✅ {channel.mention} is now a honeypot. Anyone who posts there will be banned."]
+        if not posted:
+            notes.append(f"⚠️ I couldn't post the warning message in {channel.mention}. **Post one yourself** so real people know to stay out.")
+        if not interaction.guild.me.guild_permissions.ban_members:
+            notes.append("⚠️ I don't have the **Ban Members** permission yet, so the trap won't work until you give it to me.")
+        await interaction.followup.send("\n".join(notes), ephemeral=True)
+        await log_mod_action(interaction, "🍯 Honeypot Enabled", Channel=channel.mention)
 
-        try:
-            await channel.send(embed=embed)
-            await interaction.response.send_message(f"✅ Honeypot set to {channel.mention} and warning embed deployed successfully.", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message(f"⚠️ Saved channel, but bot lacks permissions to message in {channel.mention}.", ephemeral=True)
-
-    @app_commands.command(name="honeypot_logs", description="Sets up the designated log channel for honeypot events.")
-    @app_commands.describe(channel="The channel to send honeypot logs to")
+    @app_commands.command(name="honeypot_logs", description="Chooses where honeypot bans are logged.")
+    @app_commands.describe(channel="The channel to post honeypot bans in")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @app_commands.default_permissions(administrator=True)
+    @check_is_server_admin()
     async def honeypot_logs(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        # Ensure only Server Administrators, Owner, or Developer can execute
-        if not (interaction.user.guild_permissions.administrator or interaction.user.id == interaction.guild.owner_id or interaction.user.id == self.bot.dev_id):
-            await interaction.response.send_message("❌ Authorization failed: Administrator permissions required.", ephemeral=True)
-            return
+        await self.bot.set_value("honeypot_log_channels", interaction.guild_id, channel.id)
+        await interaction.response.send_message(f"✅ Honeypot bans will be logged in {channel.mention}.", ephemeral=True)
 
-        self.bot.honeypot_log_channels[interaction.guild_id] = channel.id
-        await self.bot.save_data()
-        await interaction.response.send_message(f"✅ Success: Honeypot logs will now be sent to {channel.mention}.", ephemeral=True)
-
-    @app_commands.command(name="honeypot_disable", description="Disables honeypot monitoring on this server.")
+    @app_commands.command(name="honeypot_disable", description="Turns the honeypot off.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @app_commands.default_permissions(administrator=True)
+    @check_is_server_admin()
     async def honeypot_disable(self, interaction: discord.Interaction):
-        # Ensure only Server Administrators, Owner, or Developer can execute
-        if not (interaction.user.guild_permissions.administrator or interaction.user.id == interaction.guild.owner_id or interaction.user.id == self.bot.dev_id):
-            await interaction.response.send_message("❌ Authorization failed: Administrator permissions required.", ephemeral=True)
+        if not await self.bot.clear_value("honeypot_channels", interaction.guild_id):
+            await interaction.response.send_message("❌ This server doesn't have a honeypot.", ephemeral=True)
             return
-
-        guild_id = interaction.guild_id
-        if guild_id in self.bot.honeypot_channels:
-            del self.bot.honeypot_channels[guild_id]
-            await self.bot.save_data()
-            await interaction.response.send_message("✅ Success: Honeypot monitoring has been disabled for this server.", ephemeral=True)
-        else:
-            await interaction.response.send_message("❌ There is no active honeypot channel configured on this server.", ephemeral=True)
+        await interaction.response.send_message("✅ The honeypot is off. Posting in that channel is safe now, so remove the warning message.", ephemeral=True)
+        await log_mod_action(interaction, "🍯 Honeypot Disabled")
 
     @commands.Cog.listener()
-    async def on_message(self, message):
-        # Ignore messages outside a server context
-        if not message.guild:
+    async def on_message(self, message: discord.Message):
+        guild, author = message.guild, message.author
+        if not guild or self.bot.honeypot_channels.get(guild.id) != message.channel.id:
             return
-
-        # Check if this channel is the guild's active honeypot channel
-        honeypot_chan_id = self.bot.honeypot_channels.get(message.guild.id)
-        if not honeypot_chan_id or message.channel.id != honeypot_chan_id:
+        if author.bot or message.is_system() or author.id in (guild.owner_id, self.bot.dev_id):
             return
-
-        # Ignore Bots, Server Owner, Bot Developer, or Administrators
-        if message.author.bot:
+        if isinstance(author, discord.Member) and author.guild_permissions.administrator:
             return
-        
-        if message.author.id == message.guild.owner_id:
-            return
-
-        if message.author.id == self.bot.dev_id:
-            return
-
-        if isinstance(message.author, discord.Member) and message.author.guild_permissions.administrator:
-            return
-
-        # Double trigger safety check
-        if message.author.id in self.banning_in_progress:
-            return
-        self.banning_in_progress.add(message.author.id)
 
         try:
-            # Instantly delete the triggering message
-            try:
-                await message.delete()
-            except (discord.Forbidden, discord.NotFound):
-                pass
+            await message.delete()
+        except discord.HTTPException:
+            pass
 
-            # Execute the Ban Hammer Sequence
-            try:
-                reason = "Triggered Honeypot security channel."
-                # delete_message_seconds=86400 (24 hours of messages to delete)
-                await message.guild.ban(message.author, delete_message_seconds=86400, reason=reason)
-                
-                # Prepare the log embed
-                global_name = getattr(message.author, "global_name", None) or "None"
-                log_embed = discord.Embed(
-                    title="🚨 Honeypot Trap Triggered",
-                    description="An unauthorized user sent a message in the honeypot channel and has been banned.",
-                    color=discord.Color.dark_red()
-                )
-                log_embed.add_field(name="Username", value=message.author.name, inline=True)
-                log_embed.add_field(name="Global Name", value=global_name, inline=True)
-                log_embed.add_field(name="Discord ID", value=str(message.author.id), inline=False)
-                log_embed.add_field(name="Status", value="✅ Account banned. Message history from the past 24 hours has been purged server-wide.", inline=False)
-                
-                # Determine destination log channel
-                log_chan_id = self.bot.honeypot_log_channels.get(message.guild.id)
-                log_channel = message.guild.get_channel(log_chan_id) if log_chan_id else None
-                
-                sent = False
-                if log_channel:
-                    try:
-                        await log_channel.send(embed=log_embed)
-                        sent = True
-                    except Exception as e:
-                        print(f"Error: Lacking permissions or failed to send log to log channel: {e}")
-                
-                # Console fallback if log channel is not configured or bot failed to send there
-                if not sent:
-                    print("=====================================================")
-                    print("🚨 HONEYPOT BAN TRIGGERED (CONSOLE LOG FALLBACK)")
-                    print(f"Username: {message.author.name}")
-                    print(f"Global Name: {global_name}")
-                    print(f"Discord ID: {message.author.id}")
-                    print("Status: Account banned. 24h message history purged server-wide.")
-                    print("=====================================================")
+        # Spam bots post several messages at once; ban and log only once
+        now = time.monotonic()
+        self.recently_caught = {key: caught for key, caught in self.recently_caught.items() if now - caught < REPEAT_SECONDS}
+        key = (guild.id, author.id)
+        if key not in self.recently_caught:
+            self.recently_caught[key] = now
+            await self.ban(guild, author)
 
-            except discord.Forbidden:
-                fail_msg = f"❌ Failed to ban {message.author} - Bot lacks Ban Members permissions."
-                print(fail_msg)
-                # Try system channel fallback as an emergency notification
-                if message.guild.system_channel:
-                    try:
-                        await message.guild.system_channel.send(fail_msg)
-                    except Exception:
-                        pass
-            except Exception as e:
-                print(f"Exception during honeypot ban: {e}")
-        finally:
-            self.banning_in_progress.discard(message.author.id)
+    async def ban(self, guild: discord.Guild, author: discord.Member):
+        embed = discord.Embed(title="🚨 Honeypot Triggered", color=discord.Color.dark_red(), timestamp=discord.utils.utcnow())
+        embed.add_field(name="Username", value=author.name)
+        embed.add_field(name="Display Name", value=author.global_name or "None")
+        embed.add_field(name="ID", value=str(author.id), inline=False)
+        try:
+            await guild.ban(author, delete_message_seconds=86400, reason="Posted in the honeypot channel.")
+            embed.add_field(name="Result", value="✅ Banned, and their messages from the past 24 hours were deleted.", inline=False)
+            log.info("Honeypot banned %s (%s) in %s", author, author.id, guild.name)
+        except discord.HTTPException as e:
+            embed.add_field(name="Result", value=f"❌ I couldn't ban them. Check my **Ban Members** permission and role position. ({e})", inline=False)
+            log.warning("Honeypot could not ban %s (%s) in %s: %s", author, author.id, guild.name, e)
+
+        channel_id = self.bot.honeypot_log_channels.get(guild.id)
+        channel = (guild.get_channel(channel_id) if channel_id else None) or self.bot.get_log_channel(guild)
+        if channel:
+            await try_send(channel, embed=embed)
 
 async def setup(bot):
     await bot.add_cog(HoneypotCog(bot))

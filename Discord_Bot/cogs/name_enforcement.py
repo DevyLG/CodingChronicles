@@ -1,207 +1,189 @@
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from cogs.utils import check_is_allowed
+from cogs.utils import check_is_allowed, deny_if_outranked
 
-class NameEnforcerCog(commands.GroupCog, name="name", description="Manage profile enforcement policies."):
+STATE_LABELS = {
+    "enabled": "🟢 Always enforced",
+    "disabled": "🔴 Not enforced",
+    "default": "🟡 Follows the server default"
+}
+
+class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members' nicknames."):
     def __init__(self, bot):
         self.bot = bot
 
-    def cog_load(self):
-        if not self.enforce_nicknames_loop.is_running():
-            self.enforce_nicknames_loop.start()
+    async def cog_load(self):
+        self.enforce_nicknames_loop.start()
 
-    def cog_unload(self):
+    async def cog_unload(self):
         self.enforce_nicknames_loop.cancel()
 
-    @tasks.loop(seconds=10)
-    async def enforce_nicknames_loop(self):
-        """Polls target guilds to ensure enforced nicknames remain consistent."""
-        for guild in self.bot.guilds:
-            if guild.id not in self.bot.name_enforced_guilds:
-                continue
-                
-            for user_id, forced_nick in list(self.bot.enforced_names.items()):
-                if user_id in self.bot.disabled_name_enforcements:
-                    continue
-                    
-                should_enforce = self.bot.name_enforcement_on or (user_id in self.bot.enabled_name_enforcements)
-                if not should_enforce:
-                    continue
-                    
-                member = guild.get_member(user_id)
-                if member and member.display_name != forced_nick:
-                    if member.id == guild.owner_id: continue
-                    if member.top_role >= guild.me.top_role: continue
-                    
-                    try:
-                        await member.edit(nick=forced_nick)
-                    except discord.Forbidden:
-                        pass
+    # --- Enforcement ---
 
-    @app_commands.command(name="change", description="Registers a persistent nickname payload.")
+    def forced_name(self, guild_id: int, user_id: int) -> str | None:
+        """The nickname a member must have right now, or None if theirs isn't enforced."""
+        if guild_id not in self.bot.name_enforced_guilds:
+            return None
+        nickname, state = self.bot.enforced_names.get(guild_id, {}).get(user_id, (None, None))
+        if state == "enabled" or (state == "default" and guild_id in self.bot.name_enforce_all_guilds):
+            return nickname
+        return None
+
+    async def enforce(self, member: discord.Member) -> bool:
+        """Puts a member's enforced nickname back. Returns whether it had to be changed."""
+        forced = self.forced_name(member.guild.id, member.id)
+        if not forced or member.display_name == forced:
+            return False
+        if member.id == member.guild.owner_id or member.top_role >= member.guild.me.top_role:
+            return False  # Discord doesn't let bots rename these members
+        try:
+            await member.edit(nick=forced, reason="Enforced nickname")
+        except discord.HTTPException:
+            pass
+        return True
+
+    @tasks.loop(seconds=30)
+    async def enforce_nicknames_loop(self):
+        """Catches changes made while the bot was offline or lacked permission."""
+        for guild_id in list(self.bot.name_enforced_guilds):
+            guild = self.bot.get_guild(guild_id)
+            if not guild:
+                continue
+            for user_id in list(self.bot.enforced_names.get(guild_id, {})):
+                member = guild.get_member(user_id)
+                if member and await self.enforce(member):
+                    await asyncio.sleep(0.5)
+
+    @enforce_nicknames_loop.before_loop
+    async def before_enforce_loop(self):
+        await self.bot.wait_until_ready()
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        await self.enforce(member)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if before.display_name != after.display_name:
+            await self.enforce(after)
+
+    # --- Commands ---
+
+    async def save(self, guild_id: int, user_id: int, nickname: str, state: str):
+        await self.bot.db.async_set_enforced_name(guild_id, user_id, nickname, state)
+        self.bot.enforced_names.setdefault(guild_id, {})[user_id] = (nickname, state)
+
+    @app_commands.command(name="change", description="Sets a member's nickname and stops them from changing it.")
+    @app_commands.describe(member="Whose nickname to set", name="The nickname they must keep")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def name_change(self, interaction: discord.Interaction, member: discord.Member, name: str):
-        self.bot.enforced_names[member.id] = name
-        self.bot.enabled_name_enforcements.add(member.id)
-        await self.bot.save_names() 
-        
-        if member.id in self.bot.disabled_name_enforcements:
-            self.bot.disabled_name_enforcements.remove(member.id)
-            
-        await self.bot.save_data()
+        if member.id != interaction.user.id and await deny_if_outranked(interaction, member):
+            return
+        # Discord collapses repeated spaces, which would make the name look changed forever
+        nickname = " ".join(name.split())
+        if not 1 <= len(nickname) <= 32:
+            await interaction.response.send_message("❌ A nickname must be 1 to 32 characters long.", ephemeral=True)
+            return
 
+        await interaction.response.defer(ephemeral=True)
+        await self.save(interaction.guild_id, member.id, nickname, "enabled")
         try:
-            await member.edit(nick=name)
-            await interaction.response.send_message(f"✅ Executed: Payload **{name}** assigned to {member.mention}.", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message(f"❌ Saved to registry, but inadequate permissions to push update.", ephemeral=True)
+            await member.edit(nick=nickname, reason=f"Nickname set by {interaction.user}")
+            reply = f"✅ {member.mention} is now **{discord.utils.escape_markdown(nickname)}**."
+        except discord.HTTPException:
+            reply = f"⚠️ I saved the name, but I'm not allowed to rename {member.mention}. My role must be above theirs, and nobody can rename the server owner."
+        if interaction.guild_id not in self.bot.name_enforced_guilds:
+            reply += "\nℹ️ Name enforcement is off in this server, so they can still change it. Turn it on with `/name server`."
+        await interaction.followup.send(reply, ephemeral=True)
 
-    @app_commands.command(name="toggle", description="Modifies enforcement state flags.")
+    @app_commands.command(name="remove", description="Forgets a member's enforced nickname, so they can change it again.")
+    @app_commands.describe(member="Whose enforced nickname to remove")
+    @app_commands.allowed_installs(guilds=True, users=False)
+    @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+    @check_is_allowed()
+    async def name_remove(self, interaction: discord.Interaction, member: discord.User):
+        # Takes any user, so people who left the server can be removed too
+        if isinstance(member, discord.Member) and member.id != interaction.user.id and await deny_if_outranked(interaction, member):
+            return
+        if self.bot.enforced_names.get(interaction.guild_id, {}).pop(member.id, None) is None:
+            await interaction.response.send_message(f"❌ {member.mention} doesn't have an enforced nickname.", ephemeral=True)
+            return
+        await self.bot.db.async_remove_enforced_name(interaction.guild_id, member.id)
+        await interaction.response.send_message(f"✅ {member.mention} can change their nickname again.", ephemeral=True)
+
+    @app_commands.command(name="toggle", description="Turns enforcement on or off for one member, or sets the default.")
+    @app_commands.describe(state="What to change it to", member="Who to change it for. Leave empty to change the server default")
     @app_commands.choices(state=[
-        app_commands.Choice(name="On (Force Enable)", value="on"),
-        app_commands.Choice(name="Off (Force Disable)", value="off"),
-        app_commands.Choice(name="Reset (Default)", value="reset")
+        app_commands.Choice(name="On", value="on"),
+        app_commands.Choice(name="Off", value="off"),
+        app_commands.Choice(name="Reset (follow the server default)", value="reset")
     ])
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def name_toggle(self, interaction: discord.Interaction, state: str, member: discord.Member = None):
-        if member:
-            if member.id not in self.bot.enforced_names:
-                await interaction.response.send_message("Target not found in registry.", ephemeral=True)
+        guild_id = interaction.guild_id
+        if member is None:
+            if state == "reset":
+                await interaction.response.send_message("❌ The server default can only be on or off. To reset one person, choose a member.", ephemeral=True)
                 return
+            await self.bot.set_flag("name_enforce_all_guilds", guild_id, state == "on")
+            if state == "on":
+                reply = "🟢 By default, everyone's saved nickname is now enforced, except members set to off."
+            else:
+                reply = "🔴 By default, saved nicknames are no longer enforced, except for members set to on."
+            await interaction.response.send_message(reply, ephemeral=True)
+            return
 
-            if state == "reset":
-                self.bot.enabled_name_enforcements.discard(member.id)
-                self.bot.disabled_name_enforcements.discard(member.id)
-                await self.bot.save_data()
-                await interaction.response.send_message(f"♻️ Reverted state flags for {member.mention}.", ephemeral=True)
+        if await deny_if_outranked(interaction, member):
+            return
+        saved = self.bot.enforced_names.get(guild_id, {}).get(member.id)
+        if not saved:
+            await interaction.response.send_message(f"❌ {member.mention} doesn't have an enforced nickname. Set one with `/name change`.", ephemeral=True)
+            return
+        new_state = {"on": "enabled", "off": "disabled", "reset": "default"}[state]
+        await self.save(guild_id, member.id, saved[0], new_state)
+        await interaction.response.send_message(f"{member.mention}: {STATE_LABELS[new_state]}", ephemeral=True)
 
-            elif state == "on":
-                self.bot.enabled_name_enforcements.add(member.id)
-                self.bot.disabled_name_enforcements.discard(member.id)
-                await self.bot.save_data()
-                await interaction.response.send_message(f"🟢 State [Enabled] forced for {member.mention}.", ephemeral=True)
-            
-            elif state == "off":
-                self.bot.disabled_name_enforcements.add(member.id)
-                self.bot.enabled_name_enforcements.discard(member.id)
-                await self.bot.save_data()
-                await interaction.response.send_message(f"🔴 State [Disabled] forced for {member.mention}.", ephemeral=True)
-                
-        else:
-            if state == "reset":
-                 await interaction.response.send_message("Invalid operation. Global flag cannot be reset.", ephemeral=True)
-            elif state == "on":
-                self.bot.name_enforcement_on = True
-                await interaction.response.send_message("🟢 Global enforcement flag: TRUE.", ephemeral=True)
-            elif state == "off":
-                self.bot.name_enforcement_on = False
-                await interaction.response.send_message("🔴 Global enforcement flag: FALSE.", ephemeral=True)
-
-    @app_commands.command(name="server", description="Modifies server-level enforcement permissions.")
+    @app_commands.command(name="server", description="The main switch for nickname enforcement in this server.")
+    @app_commands.describe(state="Turn nickname enforcement on or off")
     @app_commands.choices(state=[
-        app_commands.Choice(name="On (Allow)", value="on"),
-        app_commands.Choice(name="Off (Block)", value="off")
+        app_commands.Choice(name="On", value="on"),
+        app_commands.Choice(name="Off", value="off")
     ])
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def name_server(self, interaction: discord.Interaction, state: str):
-        if state == "on":
-            self.bot.name_enforced_guilds.add(interaction.guild_id)
-            await self.bot.save_data()
-            await interaction.response.send_message("🟢 Guild added to enforcement pool.", ephemeral=True)
-        else:
-            self.bot.name_enforced_guilds.discard(interaction.guild_id)
-            await self.bot.save_data()
-            await interaction.response.send_message("🔴 Guild removed from enforcement pool.", ephemeral=True)
+        await self.bot.set_flag("name_enforced_guilds", interaction.guild_id, state == "on")
+        reply = "🟢 Nickname enforcement is **on** in this server." if state == "on" else "🔴 Nickname enforcement is **off** in this server. Saved names are kept."
+        await interaction.response.send_message(reply, ephemeral=True)
 
-    @app_commands.command(name="list", description="Lists all registered persistent nicknames and their enforcement states.")
+    @app_commands.command(name="list", description="Shows all enforced nicknames in this server.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def name_list(self, interaction: discord.Interaction):
-        if not self.bot.enforced_names:
-            await interaction.response.send_message("ℹ️ No persistent nicknames are currently registered.", ephemeral=True)
+        names = self.bot.enforced_names.get(interaction.guild_id)
+        if not names:
+            await interaction.response.send_message("ℹ️ No nicknames are enforced in this server. Add one with `/name change`.", ephemeral=True)
             return
-
-        embed = discord.Embed(
-            title="📋 Persistent Nickname Registry",
-            description="All registered nickname payloads and their enforcement status:",
-            color=discord.Color.blue()
-        )
-        
-        # Limit to 25 fields to fit Discord embeds
-        count = 0
-        for user_id, nick in list(self.bot.enforced_names.items()):
-            if count >= 25:
-                embed.set_footer(text="Showing first 25 entries. Registry holds more items.")
-                break
-                
-            if user_id in self.bot.disabled_name_enforcements:
-                state_str = "🔴 Force Disabled"
-            elif user_id in self.bot.enabled_name_enforcements:
-                state_str = "🟢 Force Enabled"
-            else:
-                state_str = "🟡 Default (Follows Global)"
-                
-            member = interaction.guild.get_member(user_id)
-            user_text = member.mention if member else f"ID: {user_id}"
-            user_tag = str(member) if member else f"User ID: {user_id}"
-            
-            embed.add_field(
-                name=user_tag,
-                value=f"**Mention**: {user_text}\n**Enforced Name**: `{nick}`\n**Status**: {state_str}",
-                inline=False
-            )
-            count += 1
-            
+        switched_on = interaction.guild_id in self.bot.name_enforced_guilds
+        default_on = interaction.guild_id in self.bot.name_enforce_all_guilds
+        lines = [
+            f"<@{user_id}> → **{discord.utils.escape_markdown(nickname)}** • {STATE_LABELS[state]}"
+            for user_id, (nickname, state) in list(names.items())[:30]
+        ]
+        embed = discord.Embed(title="📋 Enforced Nicknames", description="\n".join(lines), color=discord.Color.blue())
+        embed.add_field(name="Enforcement in this server", value="🟢 On" if switched_on else "🔴 Off (`/name server` turns it on)")
+        embed.add_field(name="Server default", value="Enforced" if default_on else "Not enforced")
+        if len(names) > 30:
+            embed.set_footer(text=f"Showing 30 of {len(names)}.")
         await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    # --- Listeners ---
-
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
-        """Immediately enforces name when a registered user leaves and rejoins the server."""
-        guild = member.guild
-        if guild.id not in self.bot.name_enforced_guilds: return
-        if member.id in self.bot.disabled_name_enforcements: return
-        
-        should_enforce = self.bot.name_enforcement_on or (member.id in self.bot.enabled_name_enforcements)
-        if not should_enforce: return
-        
-        if member.id in self.bot.enforced_names:
-            forced_name = self.bot.enforced_names[member.id]
-            if member.display_name != forced_name:
-                if member.id == guild.owner_id: return
-                if member.top_role >= guild.me.top_role: return
-                try:
-                    await member.edit(nick=forced_name)
-                except discord.Forbidden:
-                    pass
-
-    @commands.Cog.listener()
-    async def on_member_update(self, before, after):
-        """Triggers immediate reversion if a user manually circumvents name enforcement."""
-        if after.guild.id not in self.bot.name_enforced_guilds: return
-        if after.id in self.bot.disabled_name_enforcements: return
-        
-        should_enforce = self.bot.name_enforcement_on or (after.id in self.bot.enabled_name_enforcements)
-        if not should_enforce: return
-        
-        if after.id in self.bot.enforced_names:
-            forced_name = self.bot.enforced_names[after.id]
-            if after.display_name != forced_name:
-                if after.id == after.guild.owner_id: return
-                if after.top_role >= after.guild.me.top_role: return
-                try: 
-                    await after.edit(nick=forced_name)
-                except discord.Forbidden: 
-                    pass
 
 async def setup(bot):
     await bot.add_cog(NameEnforcerCog(bot))

@@ -1,271 +1,262 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+import logging
 import re
-from cogs.utils import check_is_allowed
+import unicodedata
+from functools import lru_cache
+from itertools import groupby
+from cogs.utils import check_is_allowed, is_exempt, send_log, truncate, try_send, user_label
 
-def normalize_text(text: str) -> str:
-    """Normalizes text by lowercasing, substituting leetspeak, stripping symbols, and collapsing repeating characters."""
-    text = text.lower()
-    
-    # Leetspeak substitutions
-    leet_map = {
-        '3': 'e', '4': 'a', '@': 'a', '1': 'i', '!': 'i', '|': 'i', 
-        '0': 'o', '$': 's', '5': 's', '7': 't', '9': 'g', '8': 'b',
-        'u': 'u', 'v': 'u'
-    }
-    for leet, normal in leet_map.items():
-        text = text.replace(leet, normal)
-        
-    # Strip all non-alphabetic characters
-    text = re.sub(r'[^a-z]', '', text)
-    
-    # Collapse repeating characters (e.g., "feeeck" -> "feck")
-    text = re.sub(r'(.)\1+', r'\1', text)
-    
-    return text
+log = logging.getLogger("bot.filter")
+
+MAX_WORD_LENGTH = 100
+
+# Lookalike characters accepted for each letter
+LEET = {
+    'a': 'a4@', 'b': 'b8', 'e': 'e3', 'g': 'g9', 'i': 'i1!|',
+    'o': 'o0', 's': 's5$', 't': 't7', 'u': 'uv'
+}
+LEET_TO_LETTER = {c: letter for letter, chars in LEET.items() for c in chars}
+
+# Separators people insert between letters. Lookalike symbols are left out so that no
+# character can be both a letter and a separator (keeps matching fast and unambiguous).
+JOINER = r"(?:[^\w\s@$!|'’]|_)*+"      # inside a word; apostrophes excluded so "he'll" isn't "hell"
+SPACER = r"(?:[^\w@$!|]|_){1,3}+"       # between single letters, e.g. "b a d"
+PHRASE_GAP = r"(?:[^\w@$!|]|_){0,3}+"   # between the words of a blocked phrase
+
+# Scripts normally written without spaces (or with attached particles), where word boundaries don't apply
+UNSPACED_SCRIPTS = re.compile(r'[\u0e00-\u0eff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]')
+
+# Any 1-2 character unit repeated past MAX_WORD_LENGTH characters
+LONG_REPEAT = re.compile(r'((.{1,2}?)\2{%d})\2+' % MAX_WORD_LENGTH, re.DOTALL)
+
+def clean_text(text: str) -> str:
+    """Folds case, accents, stylised letters and invisible characters."""
+    text = unicodedata.normalize('NFKD', text)
+    text = ''.join(c for c in text if not '\u0300' <= c <= '\u036f' and unicodedata.category(c) != 'Cf')
+    return unicodedata.normalize('NFKC', text).casefold()
+
+@lru_cache(maxsize=4096)
+def compile_blocked_word(entry: str) -> re.Pattern | None:
+    """Builds the pattern for a blocked word or phrase. A leading/trailing * also matches inside longer words."""
+    text = clean_text(entry).strip()
+    open_start, open_end = text.startswith('*'), text.endswith('*')
+    text = text.strip('*').strip()
+    if not text:
+        return None
+
+    has_letters = any(c.isalpha() for c in text)
+    words = []
+    for part in text.split():
+        # Purely numeric entries are matched literally
+        chars = [LEET_TO_LETTER.get(c, c) if has_letters else c for c in part]
+        chars = [c for c in chars if c.isalnum()]
+        if chars:
+            words.append(chars)
+    if not words:
+        return re.compile(re.escape(text))  # Emoji or symbols only
+
+    def letter(c: str, digits: bool = True) -> str:
+        options = LEET.get(c, c) if has_letters else c
+        if not digits:
+            options = ''.join(o for o in options if not o.isdigit()) or c
+        return '[' + re.escape(options) + ']'
+
+    # A letter may be repeated more often than in the blocked word, but never less ("ass" is not "as")
+    def joined(chars: list[str]) -> str:
+        runs = []
+        for c, group in groupby(chars):
+            extra = len(list(group)) - 1
+            runs.append(f"{letter(c)}(?:{JOINER}{letter(c)}){{{extra},}}+")
+        return JOINER.join(runs)
+
+    pattern = PHRASE_GAP.join(joined(chars) for chars in words)
+    if len(words) == 1 and len(words[0]) >= 3:
+        # Every letter spaced out; digits are ignored here so "a 5 5" isn't read as a word
+        pattern += '|' + SPACER.join(letter(c, digits=False) + '++' for c in words[0])
+
+    unspaced = bool(UNSPACED_SCRIPTS.search(text))
+    before = '' if open_start or unspaced else r'(?<![^\W_])'
+    after = '' if open_end or unspaced else r'(?![^\W_])'
+    return re.compile(f"{before}(?:{pattern}){after}")
+
+def find_blocked_words(content: str, words) -> list[str]:
+    # Shorten repeats like "aaaa..." so spam can't slow matching down
+    text = LONG_REPEAT.sub(r'\1', clean_text(content))
+    return [w for w in sorted(words) if (p := compile_blocked_word(w)) and p.search(text)]
 
 class FilterCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    filter_group = app_commands.Group(
-        name="filter",
-        description="Manage the chat word filter."
-    )
+    filter_group = app_commands.Group(name="filter", description="Block words in chat.")
 
-    @filter_group.command(name="add", description="Adds a word to the chat filter list.")
-    @app_commands.describe(word="The word or phrase to block")
+    @filter_group.command(name="add", description="Blocks a word or phrase. Messages with it are deleted.")
+    @app_commands.describe(word="What to block. Add * to also match inside longer words, e.g. word* or *word*")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def filter_add(self, interaction: discord.Interaction, word: str):
-        guild_id = interaction.guild_id
-        word_clean = word.lower().strip()
-        if not word_clean:
-            await interaction.response.send_message("❌ Cannot filter an empty word.", ephemeral=True)
+        word = word.lower().strip()
+        if len(word) > MAX_WORD_LENGTH or compile_blocked_word(word) is None:
+            await interaction.response.send_message(f"❌ Enter a word or phrase of 1 to {MAX_WORD_LENGTH} characters.", ephemeral=True)
             return
+        await self.bot.add_to("blocked_words", interaction.guild_id, word)
+        await interaction.response.send_message(f"✅ ||{word}|| is now blocked.", ephemeral=True)
 
-        # Write to Database
-        await self.bot.db.async_add_blocked_word(guild_id, word_clean)
-
-        # Update in-memory cache
-        if guild_id not in self.bot.blocked_words:
-            self.bot.blocked_words[guild_id] = set()
-        self.bot.blocked_words[guild_id].add(word_clean)
-
-        await interaction.response.send_message(f"✅ Added ||{word_clean}|| to the blocked word filter.", ephemeral=True)
-
-    @filter_group.command(name="remove", description="Removes a word from the chat filter list.")
+    @filter_group.command(name="remove", description="Unblocks a word or phrase.")
     @app_commands.describe(word="The word or phrase to unblock")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def filter_remove(self, interaction: discord.Interaction, word: str):
-        guild_id = interaction.guild_id
-        word_clean = word.lower().strip()
+        word = word.lower().strip()
+        if await self.bot.remove_from("blocked_words", interaction.guild_id, word):
+            await interaction.response.send_message(f"✅ ||{word}|| is no longer blocked.", ephemeral=True)
+        else:
+            await interaction.response.send_message("❌ That isn't on the blocked list. Type it exactly as `/filter list` shows it, including any `*`.", ephemeral=True)
 
-        # Delete from Database
-        await self.bot.db.async_remove_blocked_word(guild_id, word_clean)
+    @filter_remove.autocomplete("word")
+    async def filter_remove_autocomplete(self, interaction: discord.Interaction, current: str):
+        if not self.bot.is_allowed(interaction):
+            return []
+        matches = [w for w in sorted(self.bot.blocked_words.get(interaction.guild_id, ())) if current.lower().strip() in w]
+        return [app_commands.Choice(name=w, value=w) for w in matches[:25]]
 
-        # Update in-memory cache
-        if guild_id in self.bot.blocked_words:
-            self.bot.blocked_words[guild_id].discard(word_clean)
-
-        await interaction.response.send_message(f"✅ Removed ||{word_clean}|| from the blocked word filter.", ephemeral=True)
-
-    @filter_group.command(name="list", description="Lists all blocked words for this server.")
+    @filter_group.command(name="list", description="Shows all blocked words.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def filter_list(self, interaction: discord.Interaction):
-        guild_id = interaction.guild_id
-        words = self.bot.blocked_words.get(guild_id, set())
-
+        words = sorted(self.bot.blocked_words.get(interaction.guild_id, ()))
         if not words:
-            await interaction.response.send_message("✅ No words are currently filtered in this server.", ephemeral=True)
+            await interaction.response.send_message("ℹ️ No words are blocked in this server.", ephemeral=True)
             return
-
-        sorted_words = sorted(list(words))
-        
-        # Split into blocks if list is too long
-        word_list_str = ", ".join(f"||{w}||" for w in sorted_words)
-        if len(word_list_str) > 1000:
-            word_list_str = word_list_str[:997] + "..."
-
         embed = discord.Embed(
-            title="🛡️ Blocked Word Filter List",
-            description=f"Messages containing these words will be deleted, and authors warned.\n\n**Filtered Words**:\n{word_list_str}",
+            title=f"🛡️ Blocked Words ({len(words)})",
+            description="Messages with these are deleted, and the author gets a warning.\n\n",
             color=discord.Color.red()
         )
+        shown = 0
+        for word in words:
+            entry = f"||{word}||, "
+            if len(embed.description) + len(entry) > 4000:
+                embed.set_footer(text=f"Showing {shown} of {len(words)}.")
+                break
+            embed.description += entry
+            shown += 1
+        embed.description = embed.description.removesuffix(", ")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @filter_group.command(name="exempt_role", description="Manages role exemptions from the chat filter.")
-    @app_commands.describe(
-        action="Whether to add or remove the exemption",
-        role="The role to exempt or unexempt"
-    )
+    async def set_exemption(self, interaction: discord.Interaction, name: str, target, action: str):
+        if action == "add":
+            await self.bot.add_to(name, interaction.guild_id, target.id)
+            reply = f"✅ The word filter and spam protection now ignore {target.mention}."
+        else:
+            await self.bot.remove_from(name, interaction.guild_id, target.id)
+            reply = f"✅ The word filter and spam protection now apply to {target.mention} again."
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    @filter_group.command(name="exempt_role", description="Lets a role bypass the word filter and spam protection.")
+    @app_commands.describe(action="Add or remove the exemption", role="Which role")
     @app_commands.choices(action=[
-        app_commands.Choice(name="Add Exemption", value="add"),
-        app_commands.Choice(name="Remove Exemption", value="remove")
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove")
     ])
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def exempt_role(self, interaction: discord.Interaction, action: str, role: discord.Role):
-        guild_id = interaction.guild_id
-        if action == "add":
-            await self.bot.db.async_add_filter_exempt_role(guild_id, role.id)
-            if guild_id not in self.bot.filter_exempt_roles:
-                self.bot.filter_exempt_roles[guild_id] = set()
-            self.bot.filter_exempt_roles[guild_id].add(role.id)
-            await interaction.response.send_message(f"✅ Users with the role **{role.name}** are now exempt from the word filter.", ephemeral=True)
-        else:
-            await self.bot.db.async_remove_filter_exempt_role(guild_id, role.id)
-            if guild_id in self.bot.filter_exempt_roles:
-                self.bot.filter_exempt_roles[guild_id].discard(role.id)
-            await interaction.response.send_message(f"✅ Users with the role **{role.name}** are no longer exempt from the word filter.", ephemeral=True)
+        await self.set_exemption(interaction, "filter_exempt_roles", role, action)
 
-    @filter_group.command(name="exempt_channel", description="Manages channel exemptions from the chat filter.")
-    @app_commands.describe(
-        action="Whether to add or remove the exemption",
-        channel="The text channel to exempt or unexempt"
-    )
+    @filter_group.command(name="exempt_channel", description="Turns the word filter and spam protection off in one channel.")
+    @app_commands.describe(action="Add or remove the exemption", channel="Which channel")
     @app_commands.choices(action=[
-        app_commands.Choice(name="Add Exemption", value="add"),
-        app_commands.Choice(name="Remove Exemption", value="remove")
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove")
     ])
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def exempt_channel(self, interaction: discord.Interaction, action: str, channel: discord.TextChannel):
-        guild_id = interaction.guild_id
-        if action == "add":
-            await self.bot.db.async_add_filter_exempt_channel(guild_id, channel.id)
-            if guild_id not in self.bot.filter_exempt_channels:
-                self.bot.filter_exempt_channels[guild_id] = set()
-            self.bot.filter_exempt_channels[guild_id].add(channel.id)
-            await interaction.response.send_message(f"✅ Messages in {channel.mention} are now exempt from the word filter.", ephemeral=True)
-        else:
-            await self.bot.db.async_remove_filter_exempt_channel(guild_id, channel.id)
-            if guild_id in self.bot.filter_exempt_channels:
-                self.bot.filter_exempt_channels[guild_id].discard(channel.id)
-            await interaction.response.send_message(f"✅ Messages in {channel.mention} are no longer exempt from the word filter.", ephemeral=True)
+        await self.set_exemption(interaction, "filter_exempt_channels", channel, action)
 
-    @filter_group.command(name="exemptions", description="Lists all roles and channels exempt from the word filter.")
+    @filter_group.command(name="exemptions", description="Shows which roles and channels bypass the word filter and spam protection.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def exemptions(self, interaction: discord.Interaction):
-        guild_id = interaction.guild_id
-        exempt_roles = self.bot.filter_exempt_roles.get(guild_id, set())
-        exempt_chans = self.bot.filter_exempt_channels.get(guild_id, set())
-
-        roles_str = ", ".join(f"<@&{r_id}>" for r_id in exempt_roles) if exempt_roles else "None"
-        chans_str = ", ".join(f"<#{c_id}>" for c_id in exempt_chans) if exempt_chans else "None"
-
-        embed = discord.Embed(
-            title="🛡️ Auto-Mod Filter Exemptions",
-            color=discord.Color.blue()
-        )
-        embed.add_field(name="Exempt Roles", value=roles_str, inline=False)
-        embed.add_field(name="Exempt Channels", value=chans_str, inline=False)
+        roles = [f"<@&{role_id}>" for role_id in self.bot.filter_exempt_roles.get(interaction.guild_id, ())]
+        channels = [f"<#{channel_id}>" for channel_id in self.bot.filter_exempt_channels.get(interaction.guild_id, ())]
+        embed = discord.Embed(title="🛡️ Word Filter Exemptions", color=discord.Color.blue())
+        embed.add_field(name="Roles", value=truncate(", ".join(roles) or "None", 1024), inline=False)
+        embed.add_field(name="Channels", value=truncate(", ".join(channels) or "None", 1024), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(name="setlogchannel", description="Sets the custom moderation logging channel.")
-    @app_commands.describe(channel="The channel to send moderation and auto-mod logs to")
+    @app_commands.command(name="setlogchannel", description="Chooses where staff actions and alerts are logged.")
+    @app_commands.describe(channel="A private channel for logs. They can contain deleted messages and ticket transcripts")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def setlogchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        guild_id = interaction.guild_id
-        await self.bot.db.async_set_mod_log_channel(guild_id, channel.id)
-        self.bot.mod_log_channels[guild_id] = channel.id
-        await interaction.response.send_message(f"📝 **Moderation Logs**: Configured to log events in {channel.mention}.", ephemeral=True)
+        await self.bot.set_value("mod_log_channels", interaction.guild_id, channel.id)
+        reply = f"📝 Logs will be posted in {channel.mention}."
+        if channel.permissions_for(interaction.guild.default_role).view_channel:
+            reply += "\n⚠️ Everyone can see that channel. Logs can contain deleted messages and ticket transcripts, so a private channel is better."
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    # --- Scanning ---
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+        await self.scan_message(message)
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        """Re-checks edited messages, including ones too old to be cached."""
+        # Link previews and pins also raise this event; only real edits set edited_at
+        if payload.message.edited_at is None:
+            return
+        if payload.cached_message and payload.cached_message.content == payload.message.content:
+            return
+        await self.scan_message(payload.message)
+
+    async def scan_message(self, message: discord.Message):
+        guild, author = message.guild, message.author
+        if author.bot or not guild:
+            return
+        words = self.bot.blocked_words.get(guild.id)
+        if not words or is_exempt(self.bot, message):
+            return
+        matched = find_blocked_words(message.content, words)
+        if not matched:
             return
 
-        guild_id = message.guild.id
-        
-        # Check channel exemptions
-        exempt_channels = self.bot.filter_exempt_channels.get(guild_id, set())
-        if message.channel.id in exempt_channels:
-            return
-            
-        # Check role exemptions
-        exempt_roles = self.bot.filter_exempt_roles.get(guild_id, set())
-        if any(role.id in exempt_roles for role in message.author.roles):
-            return
+        deleted = True
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as e:
+            deleted = False
+            log.warning("Could not delete a filtered message in %s: %s", guild.name, e)
 
-        words = self.bot.blocked_words.get(guild_id, set())
-        if not words:
-            return
+        await self.bot.db.async_add_warning(guild.id, author.id, self.bot.user.id, truncate(f"Auto-Mod: used blocked word(s): {', '.join(matched)}", 1000))
+        await try_send(author, embed=discord.Embed(
+            title="⚠️ Message Deleted" if deleted else "⚠️ Blocked Word",
+            description=truncate(f"Your message in **{guild.name}** contained blocked words: {', '.join(f'||{w}||' for w in matched)}\nThis was added to your warnings.", 4096),
+            color=discord.Color.red()
+        ))
 
-        matched_words = []
-        
-        # Tokenize content to check individual words (splits by spaces and symbols)
-        tokens = re.split(r'[^\w\d_]', message.content)
-        normalized_tokens = [normalize_text(t) for t in tokens if t]
-        
-        # Fully normalized entire message for spaced-out bypass checks
-        normalized_full = normalize_text(message.content)
-
-        for blocked_word in words:
-            norm_blocked = normalize_text(blocked_word)
-            if not norm_blocked:
-                continue
-                
-            # Check 1: Exact word match on normalized tokens (avoids Scunthorpe false-positives)
-            if norm_blocked in normalized_tokens:
-                matched_words.append(blocked_word)
-                continue
-                
-            # Check 2: Substring match on the entire collapsed message (only for words >= 4 chars)
-            # Catches spacing bypasses like "f e c k" or "f.e.c.k"
-            if len(norm_blocked) >= 4 and norm_blocked in normalized_full:
-                matched_words.append(blocked_word)
-
-        if matched_words:
-            # Delete message first
-            try:
-                await message.delete()
-            except discord.Forbidden:
-                # Log error in terminal but still proceed to issue warning/log
-                print(f"❌ Auto-Mod: Lacks MANAGE_MESSAGES permission to delete message by {message.author} in {message.guild.name}")
-            except discord.NotFound:
-                pass
-
-            # Log a warning to the database
-            reason = f"Auto-Mod: Sent message containing blocked word(s): {', '.join(matched_words)}"
-            await self.bot.db.async_add_warning(guild_id, message.author.id, self.bot.user.id, reason)
-
-            # Inform user via DM
-            try:
-                embed_dm = discord.Embed(
-                    title="⚠️ Message Deleted",
-                    description=f"Your message in **{message.guild.name}** was deleted because it contained blocked words.\n**Blocked Word(s)**: {', '.join(f'||{w}||' for w in matched_words)}",
-                    color=discord.Color.red()
-                )
-                await message.author.send(embed=embed_dm)
-            except discord.HTTPException:
-                pass  # Author has DMs disabled
-
-            # Send alert to mod logs
-            log_channel = self.bot.get_log_channel(message.guild)
-            if log_channel:
-                embed_log = discord.Embed(
-                    title="🛡️ Auto-Mod Filter Triggered",
-                    color=discord.Color.red(),
-                    timestamp=discord.utils.utcnow()
-                )
-                embed_log.add_field(name="User", value=f"{message.author.mention} ({message.author} / {message.author.id})", inline=False)
-                embed_log.add_field(name="Channel", value=message.channel.mention, inline=False)
-                embed_log.add_field(name="Trigger Word(s)", value=", ".join(matched_words), inline=False)
-                embed_log.add_field(name="Original Content", value=message.content[:1024], inline=False)
-                await log_channel.send(embed=embed_log)
+        embed = discord.Embed(title="🛡️ Word Filter", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+        embed.add_field(name="User", value=user_label(author), inline=False)
+        embed.add_field(name="Channel", value=message.channel.mention, inline=False)
+        embed.add_field(name="Blocked Word(s)", value=truncate(", ".join(matched), 1024), inline=False)
+        embed.add_field(name="Message", value=truncate(message.content, 1024), inline=False)
+        if not deleted:
+            embed.add_field(name="⚠️ Not deleted", value="I need the **Manage Messages** permission there.", inline=False)
+        await send_log(self.bot, guild, embed)
 
 async def setup(bot):
     await bot.add_cog(FilterCog(bot))

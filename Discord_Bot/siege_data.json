@@ -14,7 +14,17 @@
         "**The Buddy System:** You must pair up in teams of two. You cannot move more than 5 meters away from your assigned partner.",
         "**Nade Or Nothing:** You can only secure kills using frag grenades or explosive gadgets.",
         "**Protect the President:** The lowest scoring player is the President. They pick an op with a pistol. Everyone else plays shields and protects them.",
-        "**Door Dash:** You can only enter the building through the main front double doors."
+        "**Door Dash:** You can only enter the building through the main front double doors.",
+        "**The Vertical Meatgrinder:** Pick heavy soft-breachers and vertical ops (Sledge, Buck, Ram, Fuze, Flores). Clear the floor directly above the bomb site and open every single ceiling board.",
+        "**Smoke & Mirrors (Plant & Vanish):** Pick ops with smokes and flash/blind gadgets (Glaz, Sens, Ying, Capitão, Gridlock). Smoke out the entire site, execute an instant plant within 30 seconds, and retreat to hold angles.",
+        "**The Trap Reversal:** Pick Dokkaebi, Lion, Jackal, Deimos, and IQ. Use every scanner gadget simultaneously during the first 45 seconds to hunt down and eliminate all roamers before touching site.",
+        "**Thunderstruck (EMP Overload):** Pick Thatcher, Kali, Brava, Twitch, and Flores. Completely eradicate every piece of defender electronics and gadgets before firing a single bullet.",
+        "**Breach and Clear (Phalanx 2.0):** Montagne and Blitz lead in tandem with Ash and Zofia trailing right behind them providing cover fire through door frames.",
+        "**LMG Suppressive Fire:** Anyone with an LMG (Finka, Zofia, Gridlock, Capitão, Fuze) must continuously fire down hallways whenever moving. Reload only when 0 bullets remain.",
+        "**Sniper Squad (Long Range Only):** Pick Glaz, Kali, and DMR-equipped operators (Buck, Twitch, Lion). Attackers must hold exterior rappels and distant sightlines for the first 90 seconds.",
+        "**The Hijack Crew:** Pick Brava, Twitch, and Flores. You cannot enter site until you have hacked or destroyed at least 3 defender gadgets or cameras.",
+        "**Single Door Stampede:** Entire team stacks on one single external doorway. Countdown from 3, kick it open, and rush in together like a SWAT raid.",
+        "**The Quiet Hours:** Everyone brings suppressors. No primary breach explosives or loud gadgets allowed. Silent infiltration only."
     ],
     "defense_strats": [
         "**Basement Dwellers:** Everyone anchors. Nobody is allowed to leave the objective rooms for any reason.",
@@ -31,7 +41,17 @@
         "**Silent Service:** Play Caveira, Vigil, Mute, etc. You are not allowed to sprint or make any loud noises.",
         "**Medic Ward:** Pick Doc and Thunderbird. If anyone takes damage, they must drop everything and run back to site for a heal.",
         "**Heavy Weights:** Pick all 3-armor operators. No fast movement allowed.",
-        "**No Defenses:** You are strictly forbidden from placing a single wooden barricade or wall reinforcement the entire round."
+        "**No Defenses:** You are strictly forbidden from placing a single wooden barricade or wall reinforcement the entire round.",
+        "**The Electric Fence:** Pick Bandit, Kaid, Tubarão, and Mute. Electrify/freeze and jam every single reinforced wall and hatch on site. Deny all wall breaches at all costs.",
+        "**Spider's Web (Maximum Traps):** Pick Kapkan, Frost, Lesion, Thorn, and Fenrir. Turn every doorway, staircase, and window on the approach into a lethal death trap.",
+        "**The Castle Megafort:** Pick Castle, Azami, Aruni, and Mute. Completely barricade every exterior access and choke point. Force attackers to burn all utility just to look into site.",
+        "**Camera Network (Eye in the Sky):** Pick Valkyrie, Echo, Maestro, and Mozzie. Flood the map with hidden cameras. Teammates can only shoot attackers that are actively pinged on yellow or red ping.",
+        "**Flankers Anonymous:** 4 deep roamers (Caveira, Vigil, Oryx, Solis) and 1 anchor (Doc/Rook). Roamers cannot return to site until the defuser is down.",
+        "**Runout Roulette:** Whenever an attacker outside camera or drone is spotted, at least two defenders must execute an immediate exterior runout or jump-out.",
+        "**The Shotgun Remodel:** Bring shotguns on all defenders. Open every single soft wall between bomb sites and surrounding rooms during prep phase to create one massive arena.",
+        "**Smoke & Gas Site Denial:** Pick Smoke, Tachanka, Goyo, and Tubarão. Save all fire, gas, and freeze canisters for the final 60 seconds of the round to completely deny any plant attempt.",
+        "**Heavy Armor Turtle:** Pick Rook, Doc, Skopos, Tachanka, and Mira. Take plates, stim to max health, and post up behind deployable shields and Black Mirrors.",
+        "**Hatch Drop Ambush:** Break open all floor hatches above and around the objective. Anchors hide upstairs and drop through hatches directly onto attackers planting."
     ],
     "general_strats": [
         "**Pistols Only:** Primary weapons are strictly forbidden. Time to go full John Wick.",

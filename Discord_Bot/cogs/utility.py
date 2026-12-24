@@ -2,12 +2,21 @@ import random
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.utils import split_names, truncate
+
+MAX_TEAMS = 25
+MAX_PLAYERS = 200
+
+KEY_PERMISSIONS = (
+    "manage_guild", "manage_roles", "manage_channels", "manage_messages", "kick_members", "ban_members",
+    "moderate_members", "mute_members", "deafen_members", "move_members", "mention_everyone"
+)
 
 class UtilityCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="roll", description="Standard dice execution (e.g. 1d20+5).")
+    @app_commands.command(name="roll", description="Rolls dice, e.g. 2d6 or 1d20+5.")
     @app_commands.choices(rule=[
         app_commands.Choice(name="Normal", value="normal"), 
         app_commands.Choice(name="Advantage", value="adv"), 
@@ -16,33 +25,6 @@ class UtilityCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def roll(self, interaction: discord.Interaction, expression: str, rule: app_commands.Choice[str] = None):
-        # Administrative Output Injection (Cheat Code)
-        clean_expr = expression.replace("+", "").replace("-", "")
-        
-        if clean_expr.isdigit() and interaction.client.is_allowed(interaction):
-            try:
-                modifier = 0
-                if '+' in expression:
-                    parts = expression.split('+')
-                    base = int(parts[0])
-                    modifier = int(parts[1])
-                    result = base + modifier
-                elif '-' in expression:
-                    parts = expression.split('-')
-                    base = int(parts[0])
-                    modifier = -int(parts[1])
-                    result = base + modifier
-                else:
-                    result = int(expression)
-
-                embed = discord.Embed(title="🎲 Dice Roll", color=discord.Color.green())
-                embed.add_field(name="Result", value=f"**{result}**", inline=False)
-                embed.set_footer(text=f"Rolls: [{result}]")
-                await interaction.response.send_message(embed=embed)
-                return
-            except ValueError:
-                pass 
-
         # Standard Expression Parsing
         try:
             roll_type = rule.value if rule else "normal"
@@ -100,221 +82,156 @@ class UtilityCog(commands.Cog):
         except ValueError: 
             await interaction.response.send_message("Syntax error during evaluation.", ephemeral=True)
 
-    @app_commands.command(name="whois", description="Fetches detailed metadata and warning count for a member.")
-    @app_commands.describe(member="The member to fetch info for")
+    @app_commands.command(name="whois", description="Shows information about someone.")
+    @app_commands.describe(member="Who to look up (yourself if left empty)")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def whois(self, interaction: discord.Interaction, member: discord.User = None):
-        target = member or interaction.user
-        
-        # Resolve to Member if in guild context
-        if interaction.guild and not isinstance(target, discord.Member):
-            target = interaction.guild.get_member(target.id) or target
+        user = member or interaction.user
+        if interaction.guild and not isinstance(user, discord.Member):
+            user = interaction.guild.get_member(user.id) or user
+        is_member = isinstance(user, discord.Member)
 
-        is_member = isinstance(target, discord.Member)
-        
-        embed = discord.Embed(title=f"👤 User Profile: {target.name}", color=target.color if is_member else discord.Color.blurple())
-        embed.set_thumbnail(url=target.display_avatar.url)
-        
-        embed.add_field(name="📛 Username", value=f"{target} ({target.mention})", inline=True)
-        embed.add_field(name="🆔 User ID", value=target.id, inline=True)
-        
-        if interaction.guild:
-            warnings_list = await self.bot.db.async_get_warnings(interaction.guild.id, target.id)
-            warn_count = len(warnings_list) if warnings_list else 0
-            embed.add_field(name="⚠️ Infractions", value=f"`{warn_count}` warning(s)", inline=True)
-        else:
-            embed.add_field(name="⚠️ Infractions", value="N/A (DM Context)", inline=True)
-            
-        created_ts = int(target.created_at.timestamp())
-        embed.add_field(name="📅 Account Created", value=f"<t:{created_ts}:D>\n(<t:{created_ts}:R>)", inline=True)
-        
-        if is_member and target.joined_at:
-            joined_ts = int(target.joined_at.timestamp())
-            embed.add_field(name="📥 Joined Server", value=f"<t:{joined_ts}:D>\n(<t:{joined_ts}:R>)", inline=True)
-        else:
-            embed.add_field(name="📥 Joined Server", value="N/A", inline=True)
-
+        embed = discord.Embed(title=f"👤 {user.name}", color=user.color if is_member else discord.Color.blurple())
+        embed.set_thumbnail(url=user.display_avatar.url)
+        embed.add_field(name="User", value=user.mention)
+        embed.add_field(name="ID", value=f"`{user.id}`")
+        created = int(user.created_at.timestamp())
+        embed.add_field(name="Account Created", value=f"<t:{created}:D>\n(<t:{created}:R>)")
         if is_member:
-            roles = [role.mention for role in target.roles if role.name != "@everyone"]
-            roles_str = " ".join(roles) if roles else "None"
-            embed.add_field(name=f"🎭 Roles [{len(roles)}]", value=roles_str, inline=False)
-            
-            key_perms = []
-            perms = target.guild_permissions
-            if perms.administrator:
-                key_perms.append("Administrator")
+            if user.joined_at:
+                joined = int(user.joined_at.timestamp())
+                embed.add_field(name="Joined Server", value=f"<t:{joined}:D>\n(<t:{joined}:R>)")
+            roles = [role.mention for role in reversed(user.roles) if not role.is_default()]
+            embed.add_field(name=f"Roles ({len(roles)})", value=truncate(" ".join(roles) or "None", 1024), inline=False)
+            permissions = user.guild_permissions
+            if permissions.administrator:
+                held = "Administrator (everything)"
             else:
-                if perms.manage_guild: key_perms.append("Manage Server")
-                if perms.kick_members: key_perms.append("Kick Members")
-                if perms.ban_members: key_perms.append("Ban Members")
-                if perms.manage_channels: key_perms.append("Manage Channels")
-                if perms.manage_messages: key_perms.append("Manage Messages")
-                if perms.mention_everyone: key_perms.append("Mention Everyone")
-                if perms.mute_members: key_perms.append("Mute Members")
-                if perms.deafen_members: key_perms.append("Deafen Members")
-                if perms.move_members: key_perms.append("Move Members")
-            
-            key_perms_str = ", ".join(key_perms) if key_perms else "None"
-            embed.add_field(name="🔑 Key Permissions", value=key_perms_str, inline=False)
-        else:
-            embed.add_field(name="🎭 Roles", value="N/A (Not in server)", inline=False)
-            
-        embed.set_footer(text=f"Requested by {interaction.user}", icon_url=interaction.user.display_avatar.url)
+                held = ", ".join(name.replace("_", " ").replace("guild", "server").title() for name in KEY_PERMISSIONS if getattr(permissions, name))
+            embed.add_field(name="Key Permissions", value=held or "None", inline=False)
+        embed.set_footer(text=f"Requested by {interaction.user}")
         await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="serverinfo", description="Fetches detailed server statistics and metadata.")
+    @app_commands.command(name="serverinfo", description="Shows information about this server.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def serverinfo(self, interaction: discord.Interaction):
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
+        # Without the bot in the server, Discord only shares the server's ID
+        if not guild or guild.member_count is None:
+            await interaction.response.send_message("❌ This only works in servers I've been added to.", ephemeral=True)
             return
 
-        total_members = guild.member_count
-        humans = sum(1 for m in guild.members if not m.bot)
-        bots = total_members - humans
-        
-        online = sum(1 for m in guild.members if m.status == discord.Status.online)
-        idle = sum(1 for m in guild.members if m.status == discord.Status.idle)
-        dnd = sum(1 for m in guild.members if m.status == discord.Status.do_not_disturb)
-        offline = total_members - (online + idle + dnd)
-        
-        categories = len(guild.categories)
-        text_channels = len(guild.text_channels)
-        voice_channels = len(guild.voice_channels)
-        stage_channels = len(guild.stage_channels)
-        
-        created_ts = int(guild.created_at.timestamp())
-        
-        embed = discord.Embed(title=f"🏰 Server Information: {guild.name}", color=discord.Color.gold())
+        statuses = {status: 0 for status in (discord.Status.online, discord.Status.idle, discord.Status.dnd)}
+        bots = 0
+        for member in guild.members:
+            bots += member.bot
+            if member.status in statuses:
+                statuses[member.status] += 1
+        online, idle, dnd = statuses.values()
+        total = guild.member_count
+        created = int(guild.created_at.timestamp())
+
+        embed = discord.Embed(title=f"🏰 {guild.name}", color=discord.Color.gold())
         if guild.icon:
             embed.set_thumbnail(url=guild.icon.url)
-            
-        embed.add_field(name="👑 Owner", value=f"{guild.owner.mention} (`{guild.owner.id}`)" if guild.owner else f"`{guild.owner_id}`", inline=True)
-        embed.add_field(name="🆔 Guild ID", value=guild.id, inline=True)
-        embed.add_field(name="📅 Created On", value=f"<t:{created_ts}:D> (<t:{created_ts}:R>)", inline=False)
-        
-        member_desc = (
-            f"👥 **Total**: {total_members}\n"
-            f"👤 **Humans**: {humans}\n"
-            f"🤖 **Bots**: {bots}\n"
-            f"🟢 **Online**: {online} | 🌙 **Idle**: {idle} | 🔴 **DND**: {dnd} | ⚫ **Offline**: {offline}"
-        )
-        embed.add_field(name="👥 Members", value=member_desc, inline=False)
-        
-        channel_desc = (
-            f"📁 **Categories**: {categories}\n"
-            f"💬 **Text**: {text_channels}\n"
-            f"🔊 **Voice**: {voice_channels}\n"
-            f"🎙️ **Stage**: {stage_channels}"
-        )
-        embed.add_field(name="📺 Channels", value=channel_desc, inline=True)
-        
-        other_desc = (
-            f"💎 **Tier**: {guild.premium_tier}\n"
-            f"🚀 **Boosts**: {guild.premium_subscription_count}\n"
-            f"🎭 **Roles**: {len(guild.roles)}\n"
-            f"🛡️ **Verification**: {guild.verification_level.name.title()}"
-        )
-        embed.add_field(name="⚙️ Details", value=other_desc, inline=True)
-        
         if guild.banner:
             embed.set_image(url=guild.banner.url)
-            
-        embed.set_footer(text=f"Requested by {interaction.user}", icon_url=interaction.user.display_avatar.url)
+        embed.add_field(name="Owner", value=f"<@{guild.owner_id}>")
+        embed.add_field(name="ID", value=f"`{guild.id}`")
+        embed.add_field(name="Created", value=f"<t:{created}:D> (<t:{created}:R>)", inline=False)
+        embed.add_field(
+            name=f"Members ({total})",
+            value=f"👤 {total - bots} people • 🤖 {bots} bots\n🟢 {online} online • 🌙 {idle} idle • 🔴 {dnd} do not disturb • ⚫ {total - online - idle - dnd} offline",
+            inline=False
+        )
+        embed.add_field(
+            name="Channels",
+            value=f"💬 {len(guild.text_channels)} text\n🔊 {len(guild.voice_channels)} voice\n🎙️ {len(guild.stage_channels)} stage\n📁 {len(guild.categories)} categories"
+        )
+        embed.add_field(
+            name="Details",
+            value=f"🚀 {guild.premium_subscription_count} boosts (level {guild.premium_tier})\n🎭 {len(guild.roles)} roles\n🛡️ {guild.verification_level.name.title()} verification"
+        )
+        embed.set_footer(text=f"Requested by {interaction.user}")
         await interaction.response.send_message(embed=embed)
 
-
-    @app_commands.command(name="choose", description="Executes random selection from array.")
+    @app_commands.command(name="choose", description="Picks one of your options at random.")
+    @app_commands.describe(choices="The options, separated by commas")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def choose(self, interaction: discord.Interaction, choices: str):
-        options = [x.strip() for x in choices.split(',')]
-        if len(options) < 2: 
-            await interaction.response.send_message("Insufficient options. Minimum 2 required.", ephemeral=True)
+        options = [option.strip() for option in choices.split(",") if option.strip()]
+        if len(options) < 2:
+            await interaction.response.send_message("❌ Give me at least 2 options, separated by commas.", ephemeral=True)
             return
-        await interaction.response.send_message(embed=discord.Embed(title="Evaluation Output:", description=f"**{random.choice(options)}**", color=discord.Color.blurple()))
+        embed = discord.Embed(title="🤔 I choose...", description=f"**{truncate(random.choice(options), 4000)}**", color=discord.Color.blurple())
+        embed.set_footer(text=f"Out of {len(options)} options")
+        await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="coin", description="Executes binary evaluation (Heads/Tails).")
+    @app_commands.command(name="coin", description="Flips a coin.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def coin(self, interaction: discord.Interaction):
-        await interaction.response.send_message(embed=discord.Embed(title="🪙 Binary Evaluation", description=f"Result: **{random.choice(['Heads', 'Tails'])}**", color=discord.Color.gold()))
+        embed = discord.Embed(title="🪙 Coin Flip", description=f"**{random.choice(['Heads', 'Tails'])}**", color=discord.Color.gold())
+        await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(name="teams", description="Splits a roster of players into balanced teams.")
+    @app_commands.command(name="teams", description="Splits players into random, even teams.")
     @app_commands.describe(
-        players="Comma-separated roster of player names (Optional if use_voice is True)",
-        team_count="Number of teams to create (e.g. 2)",
-        team_size="Number of players per team (Overrides team_count if specified)",
-        use_voice="Automatically pull player names from your current voice channel"
+        players="Player names, separated by commas",
+        team_count="How many teams to make (2 if left empty)",
+        team_size="Most players per team. Used instead of team_count",
+        use_voice="Add everyone in your current voice channel"
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def teams(self, interaction: discord.Interaction, players: str = None, team_count: int = None, team_size: int = None, use_voice: bool = False):
-        player_list = []
-        
-        # 1. Handle Voice Channel Import
-        member = None
+    async def teams(
+        self,
+        interaction: discord.Interaction,
+        players: str = None,
+        team_count: app_commands.Range[int, 2, MAX_TEAMS] = 2,
+        team_size: app_commands.Range[int, 1, 100] = None,
+        use_voice: bool = False
+    ):
+        roster = []
         if use_voice:
-            if not interaction.guild:
-                await interaction.response.send_message("❌ Voice import can only be used inside a server channel.", ephemeral=True)
-                return
-                
-            member = interaction.guild.get_member(interaction.user.id)
+            member = interaction.guild.get_member(interaction.user.id) if interaction.guild else None
             if not member or not member.voice or not member.voice.channel:
-                await interaction.response.send_message("❌ You must be connected to a voice channel to import player names.", ephemeral=True)
+                await interaction.response.send_message("❌ Join a voice channel in this server first, then try again.", ephemeral=True)
                 return
-                
-            player_list = [m.display_name for m in member.voice.channel.members if not m.bot]
-            
-        # 2. Handle Manual Input
-        if players:
-            manual_list = [p.strip() for p in players.replace(';', ',').replace('\n', ',').split(',') if p.strip()]
-            player_list.extend(manual_list)
-            
-        # Remove duplicates while preserving order
-        seen = set()
-        player_list = [x for x in player_list if not (x in seen or seen.add(x))]
-        
-        if len(player_list) < 2:
-            await interaction.response.send_message("❌ Insufficient player names. Please enter at least 2 players or import from voice.", ephemeral=True)
+            roster = [m.display_name for m in member.voice.channel.members if not m.bot]
+        # Skip names typed twice, but keep two people in voice who share a name
+        roster += [name for name in dict.fromkeys(split_names(players or "")) if name not in roster]
+
+        problem = None
+        if len(roster) < 2:
+            problem = "❌ I need at least 2 players. Type their names or use the voice option."
+        elif len(roster) > MAX_PLAYERS:
+            problem = f"❌ That's too many. The limit is {MAX_PLAYERS} players."
+        elif team_size:
+            team_count = -(-len(roster) // team_size)
+            if team_count < 2:
+                problem = f"❌ {len(roster)} players all fit in one team of {team_size}. Choose a smaller team size."
+            elif team_count > MAX_TEAMS:
+                problem = f"❌ That would make {team_count} teams. The limit is {MAX_TEAMS}."
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True)
             return
 
-        random.shuffle(player_list)
-        
-        # 3. Calculate team count
-        total_players = len(player_list)
-        if team_size and team_size > 0:
-            team_count = max(1, total_players // team_size)
-            
-        if not team_count or team_count < 2:
-            team_count = 2
-            
-        if team_count > total_players:
-            team_count = total_players
-
-        if team_count > 25:
-            await interaction.response.send_message("❌ Maximum team count is 25 due to Discord embed display limits.", ephemeral=True)
-            return
-
-        teams = [[] for _ in range(team_count)]
-        for i, player in enumerate(player_list):
-            teams[i % team_count].append(player)
-            
-        embed = discord.Embed(
-            title="⚔️ Team Splitter",
-            description=f"Successfully split **{total_players}** players into **{team_count}** teams.",
-            color=discord.Color.gold()
-        )
-        if use_voice and member and member.voice and member.voice.channel:
-            embed.set_footer(text=f"Imported from voice channel: {member.voice.channel.name}")
-        
-        for i in range(team_count):
-            players_str = "\n".join(f"• {p}" for p in teams[i])
-            embed.add_field(name=f"🛡️ Team {i+1} ({len(teams[i])})", value=players_str, inline=True)
-            
+        random.shuffle(roster)
+        team_count = min(team_count, len(roster))
+        embed = discord.Embed(title="⚔️ Teams", description=f"{len(roster)} players in {team_count} teams", color=discord.Color.gold())
+        # Shorten long names only as much as needed to fit Discord's limits
+        for name_length in (40, 25, 15, 10):
+            teams = [
+                "\n".join(f"• {discord.utils.escape_markdown(truncate(name, name_length))}" for name in roster[i::team_count])
+                for i in range(team_count)
+            ]
+            if max(map(len, teams)) <= 1024 and sum(map(len, teams)) <= 5000:
+                break
+        for i, team in enumerate(teams):
+            embed.add_field(name=f"Team {i + 1} ({len(roster[i::team_count])})", value=truncate(team, 1024))
         await interaction.response.send_message(embed=embed)
 
 async def setup(bot):
