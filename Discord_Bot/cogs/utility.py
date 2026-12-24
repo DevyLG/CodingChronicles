@@ -25,6 +25,32 @@ class UtilityCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def roll(self, interaction: discord.Interaction, expression: str, rule: app_commands.Choice[str] = None):
+        # Developer-only test override: a bare number (e.g. 20 or 15+5) sets the result.
+        # Output must match a normal roll; everyone else gets the usual syntax error.
+        clean_expr = expression.replace("+", "").replace("-", "")
+
+        if clean_expr.isdigit() and interaction.user.id == self.bot.dev_id:
+            try:
+                modifier = 0
+                if '+' in expression:
+                    parts = expression.split('+')
+                    base = int(parts[0])
+                    modifier = int(parts[1])
+                elif '-' in expression:
+                    parts = expression.split('-')
+                    base = int(parts[0])
+                    modifier = -int(parts[1])
+                else:
+                    base = int(expression)
+
+                embed = discord.Embed(title="🎲 Dice Roll", color=discord.Color.green())
+                embed.add_field(name="Result", value=f"**{base + modifier}**")
+                embed.set_footer(text=f"Rolls: [{base}]")
+                await interaction.response.send_message(embed=embed)
+                return
+            except ValueError:
+                pass 
+
         # Standard Expression Parsing
         try:
             roll_type = rule.value if rule else "normal"
