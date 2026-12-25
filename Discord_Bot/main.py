@@ -19,8 +19,6 @@ log = logging.getLogger("bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 COGS_DIR = os.path.join(BASE_DIR, "cogs")
-SIEGE_FILE = os.path.join(BASE_DIR, "siege_data.json")
-SIEGE_POOLS = ("attack_strats", "defense_strats", "general_strats", "attack_ops", "defense_ops")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 DISCORD_TOKEN = os.getenv('DISCORD_TOKEN')
@@ -105,19 +103,11 @@ class MyBot(commands.Bot):
         # --- Not saved ---
         self.spam_move_tasks: dict[tuple[int, int], asyncio.Task] = {}
 
-        # Siege pools, loaded from siege_data.json
-        self.attack_strats: list[str] = []
-        self.defense_strats: list[str] = []
-        self.general_strats: list[str] = []
-        self.attack_ops: list[str] = []
-        self.defense_ops: list[str] = []
-
     # --- Startup ---
 
     async def setup_hook(self):
         await self.db.init_db()
         await self.load_data()
-        await self.load_siege_data()
         await self.load_cogs()
         await self.register_persistent_views()
         # In the background: Discord can make command updates wait
@@ -196,19 +186,6 @@ class MyBot(commands.Bot):
     async def load_data(self):
         for name, value in (await self.db.get_all_data()).items():
             setattr(self, name, value)
-
-    async def load_siege_data(self):
-        def _load():
-            try:
-                with open(SIEGE_FILE, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except (OSError, json.JSONDecodeError):
-                log.exception("Could not read %s; Siege Roulette has nothing to pick from", SIEGE_FILE)
-                return {}
-
-        data = await asyncio.to_thread(_load)
-        for pool in SIEGE_POOLS:
-            setattr(self, pool, data.get(pool, []))
 
     # --- Changing saved settings (database first, then memory) ---
 

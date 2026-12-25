@@ -5,6 +5,7 @@ Run with: python -m pytest   (needs: pip install pytest)
 import asyncio
 import datetime
 import importlib
+import json
 import os
 import random
 from contextlib import asynccontextmanager
@@ -58,6 +59,11 @@ async def running_bot(tmp_path):
     await bot.load_data()
     await bot.load_cogs()
     assert not bot.failed_extensions
+    # Loading a feature makes a fresh copy of its module, so point that copy away from the real file
+    module = bot.extensions["cogs.siegeroulette"]
+    module.SIEGE_FILE = str(tmp_path / "siege_data.json")
+    if os.path.exists(module.SIEGE_FILE):
+        await module.siege.load()
     try:
         yield bot
     finally:
@@ -530,3 +536,36 @@ def test_rejoining_does_not_end_a_mute(tmp_path):
             return member
 
     assert asyncio.run(run()).timeout.call_count == 1
+
+
+# --- The Siege Roulette list ---
+
+SIEGE_LIST = {
+    "attack_strats": ["Rush"], "defense_strats": ["Hold"], "general_strats": ["Dance"], "attack_ops": ["Ash", "Sledge"], "defense_ops": ["Rook"]
+}
+
+async def change_operators(tmp_path, text, *changes):
+    """Starts the bot with this siege_data.json and runs add_op or remove_op. Returns the file afterwards and the replies."""
+    path = tmp_path / "siege_data.json"
+    path.write_text(text, encoding="utf-8")
+    replies = []
+    async with running_bot(tmp_path) as bot:
+        cog = bot.get_cog("SiegeRouletteCog")
+        for command, side, name in changes:
+            interaction = make_interaction(bot)
+            await getattr(cog, command).callback(cog, interaction, side, name)
+            replies.append(interaction.response.send_message.call_args.args[0])
+    return path.read_text(encoding="utf-8"), replies
+
+def test_operators_can_be_added_and_removed(tmp_path):
+    text, replies = asyncio.run(change_operators(
+        tmp_path, json.dumps(SIEGE_LIST), ("add_op", "attack", "Buck"), ("add_op", "attack", "ash"), ("remove_op", "defense", "rook")
+    ))
+    assert json.loads(text) == {**SIEGE_LIST, "attack_ops": ["Ash", "Buck", "Sledge"], "defense_ops": []}
+    assert [reply[0] for reply in replies] == ["✅", "❌", "✅"]
+
+@pytest.mark.parametrize("damaged", [json.dumps(SIEGE_LIST)[:-3], "", "[]"])
+def test_a_damaged_siege_list_is_never_overwritten(tmp_path, damaged):
+    text, replies = asyncio.run(change_operators(tmp_path, damaged, ("add_op", "attack", "Buck")))
+    assert text == damaged
+    assert "restart me" in replies[0]

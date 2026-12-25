@@ -19,8 +19,6 @@ LOADOUTS_FILE = os.path.join(BASE_DIR, "r6_loadouts.json")
 
 SIEGE_POOLS = ("attack_strats", "defense_strats", "general_strats", "attack_ops", "defense_ops")
 
-siege_file_lock = asyncio.Lock()
-
 ATTACK_COLOR = 0x1A5276
 DEFENSE_COLOR = 0xE67E22
 
@@ -47,11 +45,59 @@ def load_loadouts() -> dict:
 
 OPERATOR_LOADOUTS = load_loadouts()
 
-def save_siege_file(data: dict):
-    """Writes the pools atomically, so a crash can't leave a half-written file."""
-    with tempfile.NamedTemporaryFile("w", dir=BASE_DIR, delete=False, encoding="utf-8") as f:
-        json.dump(data, f, indent=4)
-    os.replace(f.name, SIEGE_FILE)
+class SiegeList:
+    """The strats and operators to pick from, kept in siege_data.json."""
+
+    def __init__(self):
+        self.pools: dict[str, list[str]] = {pool: [] for pool in SIEGE_POOLS}
+        self.loaded = False  # A list that couldn't be read is never saved, or it would replace the real one
+        self.lock = asyncio.Lock()
+
+    async def load(self):
+        def read():
+            with open(SIEGE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {pool: list(data.get(pool, [])) for pool in SIEGE_POOLS}
+        self.__init__()
+        try:
+            self.pools = await asyncio.to_thread(read)
+            self.loaded = True
+        except (OSError, ValueError, AttributeError, TypeError):
+            log.exception("Could not read %s; Siege Roulette has nothing to pick from", SIEGE_FILE)
+
+    async def add_operator(self, side: str, name: str) -> bool:
+        """Returns False if the operator is already there."""
+        async with self.lock:
+            operators = self.pools[f"{side}_ops"]
+            if name.casefold() in (op.casefold() for op in operators):
+                return False
+            await self._save(f"{side}_ops", sorted([*operators, name]))
+            return True
+
+    async def remove_operator(self, side: str, name: str) -> bool:
+        """Returns False if there is no such operator."""
+        async with self.lock:
+            operators = self.pools[f"{side}_ops"]
+            kept = [op for op in operators if op.casefold() != name.casefold()]
+            if len(kept) == len(operators):
+                return False
+            await self._save(f"{side}_ops", kept)
+            return True
+
+    async def _save(self, pool: str, names: list[str]):
+        """Writes the file atomically first, so neither a crash nor an error leaves half a change behind."""
+        changed = {**self.pools, pool: names}
+
+        def write():
+            with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(SIEGE_FILE), delete=False, encoding="utf-8") as f:
+                json.dump(changed, f, indent=4)
+            os.replace(f.name, SIEGE_FILE)
+        await asyncio.to_thread(write)
+        self.pools = changed
+
+siege = SiegeList()
+
+NOT_LOADED = "❌ I couldn't read `siege_data.json` when I started, so I won't change it. Repair the file, then restart me."
 
 def generate_loadout(op_name: str, side: str) -> str:
     """Picks random weapons this operator really has, a gadget and a challenge."""
@@ -129,10 +175,6 @@ class MultiOpModal(SafeModal, title="Roll Several Operators"):
     count_input = discord.ui.TextInput(label="How many operators? (1 - 10)", default="5", max_length=2)
     side_input = discord.ui.TextInput(label="Side (Attack, Defense or Any)", default="Any", max_length=10, required=False)
 
-    def __init__(self, bot):
-        super().__init__()
-        self.bot = bot
-
     async def on_submit(self, interaction: discord.Interaction):
         text = self.count_input.value.strip()
         if text not in {str(n) for n in range(1, 11)}:
@@ -140,8 +182,8 @@ class MultiOpModal(SafeModal, title="Roll Several Operators"):
             return
 
         side = self.side_input.value.strip().lower()
-        attackers = {op: "⚔️" for op in self.bot.attack_ops}
-        defenders = {op: "🛡️" for op in self.bot.defense_ops}
+        attackers = {op: "⚔️" for op in siege.pools["attack_ops"]}
+        defenders = {op: "🛡️" for op in siege.pools["defense_ops"]}
         if side.startswith("at"):
             pool, label, color = attackers, "Attackers", ATTACK_COLOR
         elif side.startswith("d"):
@@ -190,28 +232,28 @@ class SiegeRouletteView(SafeView):
 
     @discord.ui.button(label="Attack Strat", style=discord.ButtonStyle.primary, emoji="⚔️", row=0, custom_id="siege_btn_attack_strat")
     async def btn_attack_strat(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.roll_strat(interaction, "attack", self.bot.attack_strats, "⚔️ Attack Strat", ATTACK_COLOR)
+        await self.roll_strat(interaction, "attack", siege.pools["attack_strats"], "⚔️ Attack Strat", ATTACK_COLOR)
 
     @discord.ui.button(label="Defense Strat", style=discord.ButtonStyle.danger, emoji="🛡️", row=0, custom_id="siege_btn_defense_strat")
     async def btn_defense_strat(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.roll_strat(interaction, "defense", self.bot.defense_strats, "🛡️ Defense Strat", DEFENSE_COLOR)
+        await self.roll_strat(interaction, "defense", siege.pools["defense_strats"], "🛡️ Defense Strat", DEFENSE_COLOR)
 
     @discord.ui.button(label="Chaotic Strat", style=discord.ButtonStyle.secondary, emoji="🎲", row=0, custom_id="siege_btn_chaotic_strat")
     async def btn_chaotic_strat(self, interaction: discord.Interaction, button: discord.ui.Button):
-        pool = self.bot.attack_strats + self.bot.defense_strats + self.bot.general_strats
+        pool = siege.pools["attack_strats"] + siege.pools["defense_strats"] + siege.pools["general_strats"]
         await self.roll_strat(interaction, "chaotic", pool, "🎲 Chaotic Strat", discord.Color.dark_grey())
 
     @discord.ui.button(label="Roll Attack Op", style=discord.ButtonStyle.primary, emoji="👥", row=1, custom_id="siege_btn_attack_ops")
     async def btn_attack_ops(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.roll_operator(interaction, "attack", self.bot.attack_ops, "⚔️ Your Attacker", ATTACK_COLOR)
+        await self.roll_operator(interaction, "attack", siege.pools["attack_ops"], "⚔️ Your Attacker", ATTACK_COLOR)
 
     @discord.ui.button(label="Roll Defense Op", style=discord.ButtonStyle.danger, emoji="👥", row=1, custom_id="siege_btn_defense_ops")
     async def btn_defense_ops(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.roll_operator(interaction, "defense", self.bot.defense_ops, "🛡️ Your Defender", DEFENSE_COLOR)
+        await self.roll_operator(interaction, "defense", siege.pools["defense_ops"], "🛡️ Your Defender", DEFENSE_COLOR)
 
     @discord.ui.button(label="Roll Multiple (1-10)", style=discord.ButtonStyle.success, emoji="🎯", row=1, custom_id="siege_btn_multi_ops")
     async def btn_multi_ops(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(MultiOpModal(self.bot))
+        await interaction.response.send_modal(MultiOpModal())
 
     @discord.ui.button(label="Post to Squad", style=discord.ButtonStyle.secondary, emoji="📢", row=2, custom_id="siege_btn_post_squad")
     async def btn_post_squad(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -251,19 +293,15 @@ class SiegeRouletteCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def cog_load(self):
+        await siege.load()
+
     @siegeroulette_group.command(name="dashboard", description="Opens the buttons for rolling strats and operators.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def dashboard(self, interaction: discord.Interaction):
         view = SiegeRouletteView(self.bot)
         await interaction.response.send_message(embed=view.build_embed(), view=view)
-
-    async def save(self):
-        async with siege_file_lock:
-            await asyncio.to_thread(save_siege_file, {pool: list(getattr(self.bot, pool)) for pool in SIEGE_POOLS})
-
-    def pool(self, side: str) -> list[str]:
-        return self.bot.attack_ops if side == "attack" else self.bot.defense_ops
 
     @siegeroulette_group.command(name="add_op", description="Adds an operator to the roulette.")
     @app_commands.describe(side="Attack or defense", name="The operator's name")
@@ -275,13 +313,13 @@ class SiegeRouletteCog(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_dev()
     async def add_op(self, interaction: discord.Interaction, side: str, name: app_commands.Range[str, 1, 50]):
-        pool, name = self.pool(side), name.strip()
-        if not name or name.casefold() in (op.casefold() for op in pool):
+        name = name.strip()
+        if not siege.loaded:
+            await interaction.response.send_message(NOT_LOADED, ephemeral=True)
+            return
+        if not name or not await siege.add_operator(side, name):
             await interaction.response.send_message(f"❌ **{name}** is already in the {side} pool." if name else "❌ Enter a name.", ephemeral=True)
             return
-        pool.append(name)
-        pool.sort()
-        await self.save()
         note = "" if name in OPERATOR_LOADOUTS else "\nℹ️ It isn't in `r6_loadouts.json`, so it will get generic weapons."
         await interaction.response.send_message(f"✅ Added **{name}** to the {side} pool.{note}", ephemeral=True)
 
@@ -295,13 +333,12 @@ class SiegeRouletteCog(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_dev()
     async def remove_op(self, interaction: discord.Interaction, side: str, name: str):
-        pool, wanted = self.pool(side), name.strip().casefold()
-        kept = [op for op in pool if op.casefold() != wanted]
-        if len(kept) == len(pool):
+        if not siege.loaded:
+            await interaction.response.send_message(NOT_LOADED, ephemeral=True)
+            return
+        if not await siege.remove_operator(side, name.strip()):
             await interaction.response.send_message(f"❌ **{truncate(name, 50)}** isn't in the {side} pool.", ephemeral=True)
             return
-        pool[:] = kept
-        await self.save()
         await interaction.response.send_message(f"✅ Removed **{name.strip()}** from the {side} pool.", ephemeral=True)
 
     @siegeroulette_group.command(name="ops_list", description="Shows every operator in the roulette.")
@@ -309,7 +346,7 @@ class SiegeRouletteCog(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def ops_list(self, interaction: discord.Interaction):
         embed = discord.Embed(title="🎯 Siege Roulette Operators", color=discord.Color.orange())
-        for title, pool in (("⚔️ Attackers", self.bot.attack_ops), ("🛡️ Defenders", self.bot.defense_ops)):
+        for title, pool in (("⚔️ Attackers", siege.pools["attack_ops"]), ("🛡️ Defenders", siege.pools["defense_ops"])):
             embed.add_field(name=f"{title} ({len(pool)})", value=truncate(", ".join(sorted(pool)) or "None", 1024), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
