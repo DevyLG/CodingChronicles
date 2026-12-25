@@ -1,0 +1,18 @@
+[package]
+name = "blur_engine"
+version = "3.10.3"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Blur Auto Clicker's click engine, packaged as a DLL for Stellar Games"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+log = "0.4"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[profile.release]
+lto = true
+strip = true

@@ -1,0 +1,13 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(2, 0, 0, 0), prodvers=(2, 0, 0, 0)),
+  kids=[
+    StringFileInfo([StringTable("040904B0", [
+      StringStruct("FileDescription", "Stellar Games"),
+      StringStruct("ProductName", "Stellar Games"),
+      StringStruct("FileVersion", "2.0.0"),
+      StringStruct("ProductVersion", "2.0.0"),
+      StringStruct("LegalCopyright", "GPL-3.0. Click engine from Blur Auto Clicker by Blur009"),
+    ])]),
+    VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+  ],
+)
