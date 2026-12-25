@@ -120,6 +120,15 @@ def test_dimmed_button_does_not_match():
     assert screen.find_image(frame, picture)[0] > 0.99
 
 
+def test_flat_screen_never_looks_like_a_picture():
+    for seed in range(5):
+        picture = np.random.default_rng(seed).integers(60, 255, (20, 30, 3), np.uint8)
+        for shade in range(0, 256, 5):
+            frame = np.full((120, 160, 3), shade, np.uint8)
+            frame[:, 80:] = 255 - shade
+            assert screen.find_image(frame, picture)[0] < 0.6, (seed, shade)
+
+
 def test_one_color_picture():
     picture = np.full((10, 10, 3), (10, 200, 30), np.uint8)
     frame = np.zeros((60, 60, 3), np.uint8)

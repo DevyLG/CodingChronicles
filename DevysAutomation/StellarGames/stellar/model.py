@@ -478,6 +478,15 @@ def old_rule(rule, folder):
 def old_action(a):
     kind, value = a.get("type", ""), str(a.get("value", ""))
 
+    def whole(default):
+        try:
+            return int(float(value))
+        except ValueError:
+            return default
+
+    def spot(numbers):  # an unreadable spot stays empty, so the editor asks for it
+        return numbers if len(numbers) == 2 else None
+
     def ints():
         return [int(float(v)) for v in value.split(",")[:4] if re.fullmatch(r"\s*[+-]?\d+(\.\d+)?\s*", v)]
 
@@ -488,11 +497,11 @@ def old_action(a):
         return action("click", button=button, double=double,
                       offset=nums[:2] if len(nums) >= 2 else [0, 0])
     if "Click Custom" in kind:
-        return action("click", where="point", point=ints()[:2], button=button, double=double)
+        return action("click", where="point", point=spot(ints()[:2]), button=button, double=double)
     if "Move Mouse" in kind:
-        return action("move", point=ints()[:2])
+        return action("move", point=spot(ints()[:2]))
     if kind == "Wait (ms)":
-        return action("wait", ms=int(float(value)))
+        return action("wait", ms=max(0, whole(500)))
     if kind in ("Press Key", "Hotkey Combo"):
         return action("key", keys=value.lower().replace(" ", ""))
     if kind.startswith("Key Down"):
@@ -502,10 +511,10 @@ def old_action(a):
     if kind == "Type Text":
         return action("text", text=value)
     if kind == "Mouse Scroll":
-        return action("scroll", amount=max(-100, min(100, int(float(value or 1)))))
+        return action("scroll", amount=max(-100, min(100, whole(1))))
     if kind == "Drag and Drop":
         n = ints()
-        return action("drag", point=n[:2], to=n[2:4])
+        return action("drag", point=spot(n[:2]), to=spot(n[2:4]))
     if kind == "Set State Variable" and "=" in value:
         name, new = value.split("=", 1)
         return action("setvar", name=name.strip(), value=new.strip())
@@ -518,7 +527,7 @@ def old_action(a):
 
 def macro_to_trigger(macro):
     """Turn a recording into steps that can be edited one by one."""
-    actions, last = [], 0.0
+    actions, last, mouse = [], 0.0, None
     events = [e for e in macro["events"] if e["type"] != "move"]
     i = 0
     while i < len(events):
@@ -527,6 +536,10 @@ def macro_to_trigger(macro):
         if gap >= 15:
             actions.append(action("wait", ms=gap))
         last = e["t"]
+        if e["type"] == "wheel" and mouse != [e["x"], e["y"]]:
+            actions.append(action("move", point=[e["x"], e["y"]]))
+        if "x" in e:
+            mouse = [e["x"], e["y"]]
         nxt = events[i + 1] if i + 1 < len(events) else None
         if e["type"] == "down":
             if nxt and nxt["type"] == "up" and nxt["button"] == e["button"]:
@@ -535,6 +548,7 @@ def macro_to_trigger(macro):
                 if e["button"] == "left" and (moved or held > 0.3):
                     actions.append(action("drag", point=[e["x"], e["y"]], to=[nxt["x"], nxt["y"]],
                                           ms=max(20, round(held * 1000))))
+                    mouse = [nxt["x"], nxt["y"]]
                 else:
                     actions.append(action("click", where="point", point=[e["x"], e["y"]],
                                           button=e["button"]))

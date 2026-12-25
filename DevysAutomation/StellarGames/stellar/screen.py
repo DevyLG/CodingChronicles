@@ -5,6 +5,7 @@ import threading
 import cv2
 import mss
 import numpy as np
+from mss.exception import ScreenShotError as GrabFailed
 
 _local = threading.local()
 
@@ -19,7 +20,11 @@ def grab(region=None):
     else:
         x, y, w, h = (int(v) for v in region)
         area = {"left": x, "top": y, "width": max(1, w), "height": max(1, h)}
-    shot = sct.grab(area)
+    try:
+        shot = sct.grab(area)
+    except GrabFailed:
+        _local.sct = None  # start fresh next time
+        raise
     return np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4)[:, :, :3]
 
 
@@ -88,9 +93,17 @@ def find_image(frame, template):
         _, score, _, best = cv2.minMaxLoc(result)
         # Correlation ignores brightness, so a greyed-out button would match
         # its lit version. Take the overall color difference into account.
+        wanted = template.mean(axis=(0, 1))
         patch = frame[best[1]:best[1] + th, best[0]:best[0] + tw]
-        shift = np.abs(patch.mean(axis=(0, 1)) - template.mean(axis=(0, 1))).max() / 255.0
-        score = max(0.0, score - max(0.0, shift - 0.06))
+        shift = max(0.0, np.abs(patch.mean(axis=(0, 1)) - wanted).max() / 255.0 - 0.06)
+        if shift and score >= 0.3:  # below that, no spot could match anyway
+            # Do it for every spot, or a greyed-out copy would hide a lit one.
+            means = cv2.blur(frame, (tw, th), anchor=(0, 0))[:result.shape[0], :result.shape[1]]
+            off = cv2.absdiff(means.astype(np.float32), np.full_like(means, wanted, np.float32))
+            result -= np.maximum(off.max(axis=2) / 255.0 - 0.06, 0)
+            _, score, _, best = cv2.minMaxLoc(result)
+            shift = 0.0
+        score = max(0.0, score - shift)
     return float(score), best[0] + tw // 2, best[1] + th // 2
 
 

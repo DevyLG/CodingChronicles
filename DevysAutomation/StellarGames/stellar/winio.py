@@ -369,17 +369,20 @@ class Hotkeys(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True, name="hotkeys")
         self.bindings = {}
+        self.stops = lambda name: False
         self.paused = False
         self._held = set()
 
-    def set(self, bindings):
-        """bindings: {name: (keys, on_press, on_release or None)}"""
+    def set(self, bindings, stops=None):
+        """bindings: {name: (keys, on_press, on_release or None)}
+        stops(name) says whether that hotkey would stop something right now."""
         parsed = {}
         for name, (keys, press, release) in bindings.items():
             try:
                 parsed[name] = (parse_keys(keys), press, release)
             except ValueError:
                 continue
+        self.stops = stops or (lambda name: False)
         self.bindings = parsed
 
     @staticmethod
@@ -392,8 +395,9 @@ class Hotkeys(threading.Thread):
             for name, (codes, press, release) in list(self.bindings.items()):
                 *mods, main = codes
                 down = self._down(main) and all(self._down(m) for m in mods)
-                if down and not mods:
-                    # F6 alone shouldn't react to Ctrl+F6 or Alt+F6.
+                if down and not mods and not self.stops(name):
+                    # F6 alone shouldn't start on Ctrl+F6 or Alt+F6. Stopping has
+                    # to work even while the game or a trigger holds Ctrl.
                     down = name in self._held or not any(self._down(m) for m in (0x11, 0x12, 0x5B))
                 if down and name not in self._held:
                     self._held.add(name)
