@@ -3,6 +3,7 @@
 Run with: python -m pytest   (needs: pip install pytest)
 """
 import asyncio
+import datetime
 import importlib
 import os
 import random
@@ -183,8 +184,7 @@ class Role:
     def __ge__(self, other):
         return not self < other
 
-def test_one_role_above_the_bot_does_not_stop_the_other_auto_roles(monkeypatch):
-    monkeypatch.setattr(autoroles.asyncio, "sleep", AsyncMock())
+def test_one_role_above_the_bot_does_not_stop_the_other_auto_roles():
     roles = {position: Role(f"role {position}", position) for position in (1, 2, 8)}
     given = []
 
@@ -197,7 +197,7 @@ def test_one_role_above_the_bot_does_not_stop_the_other_auto_roles(monkeypatch):
 
     guild = MagicMock(id=GUILD, me=Obj(top_role=Role("bot", 5)), get_role=roles.get)
     member = MagicMock(guild=guild, add_roles=add_roles)
-    asyncio.run(autoroles.AutoRolesCog(Obj(autoroles={GUILD: [8, 1, 2]})).on_member_join(member))
+    asyncio.run(autoroles.AutoRolesCog(Obj(autoroles={GUILD: [8, 1, 2]})).give_roles(member))
     assert sorted(given) == [1, 2]
 
 
@@ -452,3 +452,81 @@ def test_one_broken_check_does_not_switch_the_others_off(tmp_path):
             return was_deleted(message)
 
     assert asyncio.run(run())
+
+
+# --- New members: Join Shield decides first ---
+
+WELCOME = 5
+
+async def set_up_arrivals(bot):
+    """Join Shield, welcome messages and an auto-role, all switched on. Returns the welcome channel and its server."""
+    await bot.set_value("joinshield_settings", GUILD, 30)
+    channel = make_channel(WELCOME)
+    guild = make_guild(channel)
+    guild.get_role = {1: Role("newcomer", 1)}.get
+    await bot.add_to("autoroles", GUILD, 1)
+    cog, interaction = bot.get_cog("welcome"), make_interaction(bot)
+    interaction.user = make_member(guild, user_id=50)
+    await cog.welcome_setup.callback(cog, interaction, channel, "Hi {name}", "Bye {name}")
+    return channel, guild
+
+def posted_in(channel) -> list[str]:
+    return [call.kwargs["embed"].description for call in channel.send.call_args_list]
+
+def test_an_account_that_is_too_new_is_kicked_without_a_welcome_or_goodbye(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            channel, guild = await set_up_arrivals(bot)
+            member = make_member(guild)
+
+            async def kick(reason=None):
+                guild.members_here.discard(member)
+                await happens(bot, "on_member_remove", member)  # Discord can report it before the kick returns
+            member.kick.side_effect = kick
+            await happens(bot, "on_member_join", member)
+            return member, channel
+
+    member, channel = asyncio.run(run())
+    assert member.kick.called and not member.add_roles.called
+    assert posted_in(channel) == []
+
+def test_the_goodbye_is_also_skipped_when_discord_reports_the_kick_late(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            channel, guild = await set_up_arrivals(bot)
+            member = make_member(guild)
+            await happens(bot, "on_member_join", member)
+            guild.members_here.discard(member)
+            await happens(bot, "on_member_remove", member)
+            return channel
+
+    assert posted_in(asyncio.run(run())) == []
+
+@pytest.mark.parametrize("too_new", [False, True])
+def test_everyone_who_stays_gets_a_welcome_a_role_and_later_a_goodbye(tmp_path, too_new):
+    """Including someone Join Shield wanted to kick but couldn't."""
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            channel, guild = await set_up_arrivals(bot)
+            member = make_member(guild)
+            if too_new:
+                member.kick.side_effect = discord_error(discord.Forbidden, 403)
+            else:
+                member.created_at -= datetime.timedelta(days=100)
+            await happens(bot, "on_member_join", member)
+            await happens(bot, "on_member_remove", member)
+            return member, channel
+
+    member, channel = asyncio.run(run())
+    assert member.add_roles.call_count == 1
+    assert posted_in(channel) == ["Hi Sam", "Bye Sam"]
+
+def test_rejoining_does_not_end_a_mute(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("muted_members", GUILD, USER)
+            member = make_member(make_guild())
+            await happens(bot, "on_member_join", member)
+            return member
+
+    assert asyncio.run(run()).timeout.call_count == 1

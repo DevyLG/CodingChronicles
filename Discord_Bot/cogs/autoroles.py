@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import discord
 from discord import app_commands
@@ -52,17 +51,8 @@ class AutoRolesCog(commands.GroupCog, name="autorole", description="Give new mem
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
+    async def give_roles(self, member: discord.Member):
         guild = member.guild
-        if not self.bot.autoroles.get(guild.id):
-            return
-
-        # Give Join Shield a moment to kick the member first
-        await asyncio.sleep(2)
-        if not guild.get_member(member.id):
-            return
-
         roles = []
         for role_id in self.bot.autoroles.get(guild.id, ()):
             role = guild.get_role(role_id)

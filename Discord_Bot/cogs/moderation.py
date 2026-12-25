@@ -318,8 +318,7 @@ class ModerationCog(commands.Cog):
         embed.add_field(name="User", value=user_label(after), inline=False)
         await send_log(self.bot, after.guild, embed)
 
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
+    async def restore_mute(self, member: discord.Member):
         """Leaving and rejoining doesn't end a mute."""
         if self.bot.is_muted(member.guild.id, member.id) and not member.is_timed_out():
             ends = (await self.bot.db.async_get_timed_mutes()).get((member.guild.id, member.id))

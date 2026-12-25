@@ -78,12 +78,10 @@ class WelcomeCog(commands.GroupCog, name="welcome", description="Greet new membe
             allowed_mentions=discord.AllowedMentions(users=[member], everyone=False, roles=False)
         )
 
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
+    async def say_welcome(self, member: discord.Member):
         await self.post(member, "welcome_msg", f"👋 Welcome to {member.guild.name}!", discord.Color.green(), mention=True)
 
-    @commands.Cog.listener()
-    async def on_member_remove(self, member: discord.Member):
+    async def say_goodbye(self, member: discord.Member):
         await self.post(member, "goodbye_msg", "👋 Member Left", discord.Color.orange(), mention=False)
 
 async def setup(bot):

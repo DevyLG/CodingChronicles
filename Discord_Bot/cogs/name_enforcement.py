@@ -63,10 +63,6 @@ class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members'
         await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
-        await self.enforce(member)
-
-    @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
         if before.display_name != after.display_name:
             await self.enforce(after)

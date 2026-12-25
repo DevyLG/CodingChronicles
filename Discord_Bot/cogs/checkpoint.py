@@ -14,11 +14,23 @@ MESSAGE_CHECKS = (
     ("AntiSpamCog", "check_invites", True),
 )
 
+# What happens to a new member once Join Shield lets them stay, in this order
+WELCOME_STEPS = (
+    ("ModerationCog", "restore_mute"),
+    ("name", "enforce"),
+    ("autorole", "give_roles"),
+    ("welcome", "say_welcome"),
+)
+
 class CheckpointCog(commands.Cog):
-    """Every message passes through here once. The features decide what isn't allowed; this decides who gets asked first."""
+    """Every message and new member passes through here once. The features decide what isn't allowed; this decides who gets asked first.
+
+    The audit log and raid protection listen for themselves, because they also count the people who are kicked.
+    """
 
     def __init__(self, bot):
         self.bot = bot
+        self.not_welcomed: set[tuple[int, int]] = set()  # (server, member) of people who joined but weren't let in yet
 
     async def ask(self, feature: str, method: str, *args) -> bool:
         """Whether a feature dealt with it. One that is broken or didn't load is skipped, so the others keep working."""
@@ -52,6 +64,26 @@ class CheckpointCog(commands.Cog):
         for feature, method, checks_edits in MESSAGE_CHECKS:
             if checks_edits and await self.ask(feature, method, message):
                 return
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        key = (member.guild.id, member.id)
+        self.not_welcomed.add(key)
+        if await self.ask("ProtectionCog", "check_member", member):
+            return
+        self.not_welcomed.discard(key)
+        if not member.guild.get_member(member.id):
+            return  # They left in the meantime
+        for feature, method in WELCOME_STEPS:
+            await self.ask(feature, method, member)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        key = (member.guild.id, member.id)
+        if key in self.not_welcomed:
+            self.not_welcomed.discard(key)  # Nobody saw them arrive, so there is no goodbye either
+        else:
+            await self.ask("welcome", "say_goodbye", member)
 
 async def setup(bot):
     await bot.add_cog(CheckpointCog(bot))

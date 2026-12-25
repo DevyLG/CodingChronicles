@@ -85,15 +85,15 @@ class ProtectionCog(commands.Cog):
             )
         await log_mod_action(interaction, "🛡️ Join Shield Changed", Minimum_Account_Age=f"{min_age_days} days" if min_age_days else "Off")
 
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
+    async def check_member(self, member: discord.Member) -> bool:
+        """Kicks accounts that are too new. Returns whether the member was kicked."""
         guild = member.guild
         min_days = self.bot.joinshield_settings.get(guild.id) or 0
         if member.bot or min_days <= 0:
-            return  # Bots can only be added by staff
+            return False  # Bots can only be added by staff
         age = (discord.utils.utcnow() - member.created_at).days
         if age >= min_days:
-            return
+            return False
 
         # Tell them before kicking; the bot can't message them once they've left
         await try_send(
@@ -104,13 +104,16 @@ class ProtectionCog(commands.Cog):
         embed = discord.Embed(title="🛡️ Join Shield", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
         embed.add_field(name="User", value=user_label(member), inline=False)
         embed.add_field(name="Account Age", value=f"{age} days (minimum {min_days})", inline=False)
+        kicked = False
         try:
             await member.kick(reason=f"Join Shield: account is {age} days old, minimum is {min_days}")
+            kicked = True
             embed.add_field(name="Result", value="✅ Kicked", inline=False)
         except discord.HTTPException as e:
             log.warning("Join Shield could not kick %s in %s: %s", member, guild.name, e)
             embed.add_field(name="Result", value="❌ I couldn't kick them. Check my **Kick Members** permission.", inline=False)
         await send_log(self.bot, guild, embed)
+        return kicked
 
 async def setup(bot):
     await bot.add_cog(ProtectionCog(bot))
