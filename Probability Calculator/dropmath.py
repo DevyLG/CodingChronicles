@@ -77,6 +77,10 @@ def simulate(drop, copies=1, rng=random):
 # ---- reading what people type ----
 
 def _number(text):
+    if re.fullmatch(r"[1-9]\d{0,2}(,\d{3})+(\.\d*)?", text):
+        text = text.replace(",", "")
+    elif "," in text:  # 0,5 means a half in many countries, never 5
+        raise ValueError("Use a dot, like 0.5")
     if not re.fullmatch(r"\d+\.?\d*|\.\d+", text):
         raise ValueError("Type a number, like 5 or 0.5")
     return float(text)
@@ -84,7 +88,7 @@ def _number(text):
 
 def parse_drop(text):
     """'5', '5%', '1/20' and '1 in 20' all mean a 5% chance."""
-    text = text.strip().lower().replace(",", "")
+    text = text.strip().lower()
     parts = re.split(r"\s*(?:/|in)\s*", text)
     if len(parts) == 2:
         top, bottom = _number(parts[0]), _number(parts[1])

@@ -62,6 +62,13 @@ def test_reading_drop_chances():
             dm.parse_drop(bad)
 
 
+def test_a_decimal_comma_is_not_read_as_a_bigger_number():
+    for bad in ("0,5", "1,5%", "1/2,5", "0,0001", "0,100"):
+        with pytest.raises(ValueError, match="Use a dot"):
+            dm.parse_drop(bad)
+    assert dm.parse_drop("1 in 1,000,000") == pytest.approx(1e-6)
+
+
 def test_reading_the_rest():
     assert dm.parse_target("99.9%") == pytest.approx(0.999)
     for bad in ("100", "0", "", "x"):
