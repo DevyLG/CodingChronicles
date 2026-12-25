@@ -1,38 +1,38 @@
-# Encryption and Decryption Tool
+# Messager
 
-This is a Python-based tool for encrypting and decrypting messages using the **Fernet symmetric encryption** method. It allows the user to encrypt and decrypt messages with a private key and also includes a feature to generate a new key.
+Locks messages so only friends who have your key can read them. It runs in your terminal.
 
-## Features
-- Encrypt messages with a provided key.
-- Decrypt encrypted messages with the same key.
-- Generate a new encryption key for securing messages.
-- Provides user-friendly output using colors (via `colorama`).
+Open `Messager.exe`. Windows may warn that it's unsigned: click More info, then Run anyway.
 
+## What's in it
 
+- **F1 Lock**: type a message and watch it scramble. Press Enter to copy the locked version, then send it anywhere.
+- **F2 Unlock**: paste a locked message to read it. Messager tries all of your keys, then says which one opened it and when it was locked.
+- **F3 Keys**: switch keys, make a new one, copy one for a friend, or add one a friend sent you.
 
+Each key has its own colour and picture. If you and a friend see the same picture, you have the same key.
 
-## How to use
-- open terminal or powershell
-- Messager.exe -genkey
-- Send the key to your friends. When they gen their own key. You can simple change it to that key
-- Messager.exe -encode "Message"
-- Messager.exe -decode "Encoded Message"
+## Your keys
 
+Keys are the `.key` files next to Messager. Anyone who has one can read messages locked with it, so send it privately and never put it on GitHub. Messager never replaces or deletes a key. If you lose one, messages locked with it can't be opened.
 
-
-
-## If you want to use the python file
-Follow the steps below
-
-## Requirements
-- Python 3.x
-- `cryptography` library
-- `colorama` library
-- `argparse` (for command-line argument parsing)
-
-### Installing Dependencies
-
-To install the required dependencies, run:
+## Quick use without the app
 
 ```bash
-pip install cryptography colorama
+Messager --encode "Message"
+Messager --decode "Locked message"
+Messager --genkey
+```
+
+These use `private.key`. Add `--keyfile custom.key` to use another one. If you already have a `private.key`, `--genkey` needs a new name, such as `--genkey --keyfile friends.key`.
+
+## Running or changing the code
+
+Needs Python 3.10 or newer.
+
+```bash
+pip install -r requirements.txt
+python Messager.py
+```
+
+`Messager.py` is the app, `locksmith.py` does the keys and locking, and `clipboard.py` does copy and paste. `build.bat` rebuilds the exe. To run the tests, `pip install pytest` and then `python -m pytest`.
