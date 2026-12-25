@@ -215,12 +215,14 @@ class SiegeRouletteView(SafeView):
 
     @discord.ui.button(label="Post to Squad", style=discord.ButtonStyle.secondary, emoji="📢", row=2, custom_id="siege_btn_post_squad")
     async def btn_post_squad(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = last_results.pop(interaction.user.id, None)
+        embed = last_results.get(interaction.user.id)
         if not embed:
             await interaction.response.send_message("❌ Roll something first, then you can share it.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
         error = await post_to_channel(interaction, embed)
+        if not error and last_results.get(interaction.user.id) is embed:
+            del last_results[interaction.user.id]  # Each roll is shared once
         await interaction.followup.send(error or "📢 Posted your latest roll.", ephemeral=True)
 
     @discord.ui.button(label="Clear Rolls", style=discord.ButtonStyle.secondary, emoji="🧹", row=2, custom_id="siege_btn_clear_spam")
@@ -239,7 +241,12 @@ class SiegeRouletteView(SafeView):
         await interaction.followup.send(f"🧹 Deleted {cleared} shared roll(s) from this channel.", ephemeral=True)
 
 class SiegeRouletteCog(commands.Cog):
-    siegeroulette_group = app_commands.Group(name="siegeroulette", description="Random strats and operators for Rainbow Six Siege.")
+    siegeroulette_group = app_commands.Group(
+        name="siegeroulette",
+        description="Random strats and operators for Rainbow Six Siege.",
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True)
+    )
 
     def __init__(self, bot):
         self.bot = bot

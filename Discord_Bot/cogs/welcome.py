@@ -16,6 +16,8 @@ def format_message(template: str, member: discord.Member, mention: bool = True) 
         template = template.replace(placeholder, value)
     return truncate(template, 4000)
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class WelcomeCog(commands.GroupCog, name="welcome", description="Greet new members and say goodbye."):
     def __init__(self, bot):
         self.bot = bot

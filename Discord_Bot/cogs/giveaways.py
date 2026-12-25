@@ -12,6 +12,7 @@ log = logging.getLogger("bot.giveaways")
 FOOTER_UPDATE_SECONDS = 5
 GIVE_UP_ON_SERVER = 7 * 86400
 GIVE_UP_ON_ANNOUNCING = 86400
+WINNERS_ONLY = discord.AllowedMentions(everyone=False, roles=False)  # A prize's name can't ping anyone else
 
 class GiveawayButton(discord.ui.Button):
     def __init__(self, giveaway_id: int):
@@ -67,12 +68,14 @@ class GiveawaysCog(commands.Cog):
 
     async def update_footer(self, giveaway_id: int, message: discord.Message):
         try:
-            await asyncio.sleep(FOOTER_UPDATE_SECONDS)
-            total = self.footer_totals.pop(giveaway_id, None)
-            if message.embeds and total is not None:
-                embed = message.embeds[0]
-                embed.set_footer(text=f"Entries: {total}")
-                await message.edit(embed=embed)
+            # Repeats if someone clicked during the edit, or their entry wouldn't show
+            while giveaway_id in self.footer_totals:
+                await asyncio.sleep(FOOTER_UPDATE_SECONDS)
+                total = self.footer_totals.pop(giveaway_id)
+                if message.embeds:
+                    embed = message.embeds[0]
+                    embed.set_footer(text=f"Entries: {total}")
+                    await message.edit(embed=embed)
         except discord.HTTPException as e:
             log.warning("Could not update the entry count of giveaway %s: %s", giveaway_id, e)
         finally:
@@ -171,7 +174,7 @@ class GiveawaysCog(commands.Cog):
             await interaction.followup.send("❌ Nobody else entered who is still in the server." if channel else "❌ The giveaway's channel was deleted.", ephemeral=True)
             return
         mentions = ", ".join(f"<@{user_id}>" for user_id in picked)
-        await channel.send(f"🎉 **New winner{'s' if len(picked) > 1 else ''}**: {mentions}! You won **{prize}**!")
+        await channel.send(f"🎉 **New winner{'s' if len(picked) > 1 else ''}**: {mentions}! You won **{prize}**!", allowed_mentions=WINNERS_ONLY)
         await db.async_save_giveaway_winners(giveaway, earlier + picked)
         await interaction.followup.send(f"✅ Rerolled **{prize}**: {mentions}", ephemeral=True)
         await log_mod_action(interaction, "🎉 Giveaway Rerolled", Prize=prize, New_Winners=mentions)
@@ -249,14 +252,15 @@ class GiveawaysCog(commands.Cog):
             announcement = f"🎉 **Congratulations** {mentions}! You won **{prize}**!"
             color = discord.Color.gold()
         else:
-            result = f"**Prize**: **{prize}**\n\nNobody entered."
-            announcement = f"😢 The giveaway for **{prize}** ended, but nobody entered."
+            problem = "everyone who entered has left the server" if entries else "nobody entered"
+            result = f"**Prize**: **{prize}**\n\nNo winner: {problem}."
+            announcement = f"😢 The giveaway for **{prize}** ended, but {problem}."
             color = discord.Color.red()
 
         # The announcement and the original message are updated independently: one failing must not stop the other
         delivered = temporary_failure = False
         try:
-            await channel.send(announcement)
+            await channel.send(announcement, allowed_mentions=WINNERS_ONLY)
             delivered = True
         except Exception as e:
             temporary_failure = isinstance(e, (discord.DiscordServerError, OSError, asyncio.TimeoutError))

@@ -10,6 +10,8 @@ STATE_LABELS = {
     "default": "🟡 Follows the server default"
 }
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members' nicknames."):
     def __init__(self, bot):
         self.bot = bot

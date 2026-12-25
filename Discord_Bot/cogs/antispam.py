@@ -154,6 +154,18 @@ class AntiSpamCog(commands.Cog):
         elif message.guild.id in self.bot.invite_block_guilds:
             await self.check_invites(message)
 
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        """Catches invites that are added to a message after it was sent."""
+        message = payload.message
+        if not message.guild or message.guild.id not in self.bot.antispam_guilds or message.guild.id not in self.bot.invite_block_guilds:
+            return
+        # Link previews and pins also raise this event; only real edits set edited_at
+        if message.edited_at is None or (payload.cached_message and payload.cached_message.content == message.content):
+            return
+        if not self.is_ignored(message):
+            await self.check_invites(message)
+
     async def delete(self, messages: list[discord.Message]) -> bool:
         """Returns False if any message couldn't be deleted."""
         by_channel = {}

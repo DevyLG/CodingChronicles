@@ -1,4 +1,5 @@
 import random
+import re
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -6,6 +7,8 @@ from cogs.utils import split_names, truncate
 
 MAX_TEAMS = 25
 MAX_PLAYERS = 200
+
+DICE = re.compile(r"([0-9]{0,9})d([0-9]{1,9})((?:[+-][0-9]{1,9})*)")  # d20, 2d6, 1d20+5-2
 
 KEY_PERMISSIONS = (
     "manage_guild", "manage_roles", "manage_channels", "manage_messages", "kick_members", "ban_members",
@@ -54,24 +57,13 @@ class UtilityCog(commands.Cog):
         # Standard Expression Parsing
         try:
             roll_type = rule.value if rule else "normal"
-            expression = expression.lower().strip()
-            modifier = 0
-            
-            if '+' in expression: 
-                parts = expression.split('+')
-                expression = parts[0]
-                modifier = int(parts[1])
-            elif '-' in expression: 
-                parts = expression.split('-')
-                expression = parts[0]
-                modifier = -int(parts[1])
-
-            if 'd' not in expression: 
-                await interaction.response.send_message("Syntax error. Expected format: XdY", ephemeral=True)
+            match = DICE.fullmatch("".join(expression.lower().split()))
+            if not match:
+                await interaction.response.send_message("❌ I don't understand that. Try something like `d20`, `2d6` or `1d20+5`.", ephemeral=True)
                 return
-                
-            num_dice, die_type = map(int, expression.split('d'))
-            
+            num_dice, die_type = int(match[1] or 1), int(match[2])
+            modifier = sum(map(int, re.findall(r"[+-][0-9]+", match[3])))
+
             # Enforce constraints to prevent performance degradation
             if num_dice < 1 or die_type < 2:
                 await interaction.response.send_message("❌ Invalid dice parameters. Count must be >= 1 and sides must be >= 2.", ephemeral=True)

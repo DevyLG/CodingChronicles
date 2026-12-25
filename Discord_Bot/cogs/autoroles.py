@@ -7,6 +7,8 @@ from cogs.utils import check_is_allowed, is_self_assignable, role_problem
 
 log = logging.getLogger("bot.autoroles")
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class AutoRolesCog(commands.GroupCog, name="autorole", description="Give new members roles automatically."):
     def __init__(self, bot):
         self.bot = bot
@@ -64,7 +66,10 @@ class AutoRolesCog(commands.GroupCog, name="autorole", description="Give new mem
         roles = []
         for role_id in self.bot.autoroles.get(guild.id, ()):
             role = guild.get_role(role_id)
-            if role and is_self_assignable(role):
+            if role and role >= guild.me.top_role:
+                # Discord would refuse it, and the roles after it would be skipped
+                log.warning("Skipped auto-role %s in %s because it is above my highest role", role.name, guild.name)
+            elif role and is_self_assignable(role):
                 roles.append(role)
             elif role:
                 # The role may have gained staff permissions since it was configured

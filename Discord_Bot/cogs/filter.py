@@ -56,6 +56,11 @@ def compile_blocked_word(entry: str) -> re.Pattern | None:
             words.append(chars)
     if not words:
         return re.compile(re.escape(text))  # Emoji or symbols only
+    if sum(map(len, words)) == 1 and len(text) > 1:
+        # Like "c++" or "<3": without its symbols, this would block every single "c" or "3"
+        before = r'(?<![^\W_])' if text[0].isalnum() and not open_start else ''
+        after = r'(?![^\W_])' if text[-1].isalnum() and not open_end else ''
+        return re.compile(before + re.escape(text) + after)
 
     def letter(c: str, digits: bool = True) -> str:
         options = LEET.get(c, c) if has_letters else c
@@ -90,7 +95,12 @@ class FilterCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    filter_group = app_commands.Group(name="filter", description="Block words in chat.")
+    filter_group = app_commands.Group(
+        name="filter",
+        description="Block words in chat.",
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False)
+    )
 
     @filter_group.command(name="add", description="Blocks a word or phrase. Messages with it are deleted.")
     @app_commands.describe(word="What to block. Add * to also match inside longer words, e.g. word* or *word*")

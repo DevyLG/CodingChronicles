@@ -37,7 +37,9 @@ class AnnouncementModal(SafeModal, title="Create Announcement"):
                 content=f"@{self.ping}" if self.ping else None, embed=embed, allowed_mentions=discord.AllowedMentions(everyone=True)
             )
         except discord.HTTPException as e:
-            # Give the text back, so a long announcement is never lost to a permission problem
+            # Give the text back, so a long announcement is never lost to a permission problem.
+            # Without the image, because a broken link would make Discord refuse this message too
+            embed.set_image(url=None)
             await interaction.followup.send(f"❌ I couldn't post in {self.channel.mention}: {e}\nHere is your announcement, so you can copy it:", embed=embed, ephemeral=True)
             return
         await interaction.followup.send(f"✅ Announcement posted: {message.jump_url}", ephemeral=True)

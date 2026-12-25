@@ -76,6 +76,14 @@ class Bracket:
 def clean_name(name: str) -> str:
     return " ".join(name.split())[:NAME_LENGTH]
 
+def number_repeats(names: list[str]) -> list[str]:
+    """Two people can share a display name; adds a number so both can be told apart."""
+    seen, result = {}, []
+    for name in names:
+        seen[name] = seen.get(name, 0) + 1
+        result.append(name if seen[name] == 1 else f"{name[:NAME_LENGTH - 5]} ({seen[name]})")
+    return result
+
 def make_teams(players: list[str], team_size: int, shuffle: bool) -> list[list[str]]:
     """Splits players into the fewest teams that respect team_size, keeping sizes as even as possible."""
     players = list(players)
@@ -272,7 +280,7 @@ def apply_action(state: dict, action: str, arg: str, user: discord.abc.User):
             if signups.pop(str(user.id), None) is None:
                 raise ActionError("ℹ️ You aren't signed up.")
         elif action == "start":
-            players = list(signups.values())
+            players = number_repeats(list(signups.values()))
             if error := player_error(len(players), state["team_size"]):
                 raise ActionError(error)
             state["players"] = players
@@ -405,12 +413,7 @@ class TournamentCog(commands.Cog):
                 if player and player not in roster:
                     roster.append(player)
 
-        # Two people in voice can share a display name; keep both
-        seen = {}
-        for i, player in enumerate(roster):
-            seen[player] = seen.get(player, 0) + 1
-            if seen[player] > 1:
-                roster[i] = f"{player[:NAME_LENGTH - 5]} ({seen[player]})"
+        roster = number_repeats(roster)
 
         open_signups = not players and not use_voice
         if not open_signups and (error := player_error(len(roster), team_size)):

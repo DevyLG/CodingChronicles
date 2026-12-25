@@ -105,6 +105,10 @@ class TempVoiceUserSelect(discord.ui.UserSelect):
             if target.id == interaction.user.id:
                 await interaction.followup.send("❌ You cannot kick yourself.", ephemeral=True)
                 return
+            if target.id == interaction.guild.me.id:
+                # Without access the bot couldn't delete the empty lobby later
+                await interaction.followup.send("❌ I need access to manage this channel, so you can't kick me.", ephemeral=True)
+                return
             try:
                 await self.target_channel.set_permissions(target, connect=False, reason=f"Kicked from TempVoice by {interaction.user}")
                 if target.voice and target.voice.channel and target.voice.channel.id == self.target_channel.id:
@@ -259,6 +263,8 @@ class TempVoiceControlView(SafeView):
             log.error(f"Error updating permissions after claim: {e}")
         await interaction.followup.send(f"👑 You are now the owner of **{interaction.channel.name}**!", ephemeral=True)
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class TempVoiceCog(commands.GroupCog, name="tempvoice", description="Voice channels that are created when you need them."):
     def __init__(self, bot):
         self.bot = bot

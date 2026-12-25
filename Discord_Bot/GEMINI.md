@@ -25,6 +25,7 @@
   - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/siegeroulette dashboard`):
     `@app_commands.allowed_installs(guilds=True, users=True)`
     `@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)`
+- **Command Groups**: Discord ignores install and context scopes on subcommands. Declare them on the `GroupCog` class or in `app_commands.Group(...)` as well.
 - **Authorization**: Restricted commands must use `@check_is_allowed()` from `cogs.utils` (which validates `bot.dev_id`, `guild.owner_id`, or `bot.bot_admins`), or `@check_is_owner()`, `@check_is_server_admin()` or `@check_is_dev()`. Use checks instead of `if` statements in the command, because `/help` uses them to decide what to show.
 - **Role Hierarchy Safety**: Any command or button that assigns/removes roles MUST verify:
   1. `not role.is_default() and not role.managed and not role.permissions.administrator`
@@ -43,4 +44,5 @@
 - **Backups**: `cogs/backups.py` saves a daily copy of the database in `backups/` and keeps the latest 7. Never commit that folder.
 - **Mod Logging**: Use `log_mod_action(...)` for staff actions and `send_log(...)` for automatic alerts, both from `cogs.utils`.
 - **Console Output**: Use `logging.getLogger("bot.<feature>")`, never `print()`.
+- **Tests**: `python -m pytest` in this folder runs `test_bot.py` against made-up servers. It never uses the real token or database. Add a failing test before fixing a bug.
 - **Shared Helpers**: Parse durations, colors and name lists with the helpers in `cogs/utils.py`.

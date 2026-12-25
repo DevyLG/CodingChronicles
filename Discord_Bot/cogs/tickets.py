@@ -25,6 +25,8 @@ class TicketWelcomeView(SafeView):
     async def btn_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.client.get_cog("ticket").execute_delete(interaction)
 
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
 class TicketsCog(commands.GroupCog, name="ticket", description="Private support tickets."):
     def __init__(self, bot):
         self.bot = bot
