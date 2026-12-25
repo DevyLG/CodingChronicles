@@ -851,7 +851,7 @@ class MainWindow(QMainWindow):
             "run": (s["hotkey_run"], self._run_hotkey, None),
             "record": (s["hotkey_record"], lambda: self.bridge.hotkey.emit("record"), None),
             "clicker": (s["hotkey_clicker"], self._clicker_down, self._clicker_up),
-        })
+        }, self._would_stop)
         on_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         if on_top != s["on_top"]:
             visible = self.isVisible()
@@ -869,6 +869,10 @@ class MainWindow(QMainWindow):
 
     def pause_hotkeys(self, on):
         self.hotkeys.paused = on
+
+    def _would_stop(self, name):
+        return {"stop": True, "run": self.engine.running, "clicker": self.clicker.running,
+                "record": self.recorder is not None}[name]
 
     def _panic(self):
         self.clicker.stop()

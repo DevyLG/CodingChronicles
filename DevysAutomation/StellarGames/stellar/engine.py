@@ -62,26 +62,27 @@ class Engine:
             self.go = threading.Event()
             self.running = True
             self._size_warned = False
+            self._blind = False
 
         ready = []
         for t in prof["triggers"]:
             wrong = model.problems(t, prof)
-            if only_trigger:
-                if t["id"] == only_trigger:
-                    wrong = [w for w in wrong if "condition" not in w]
-                else:
-                    continue
+            if t["id"] == only_trigger:
+                wrong = [w for w in wrong if "condition" not in w]
             if wrong:
-                if t["enabled"] or only_trigger:
+                if t["id"] == only_trigger or t["enabled"] and not only_trigger:
                     self.on_log("warn", f"\"{t['name']}\" is skipped because {' and '.join(wrong)}.")
             else:
                 ready.append(t)
+        # Steps may run any trigger that works, even when only one is tried.
+        self.ready = {t["id"]: t for t in ready}
+        if only_trigger:
+            ready = [t for t in ready if t["id"] == only_trigger]
         if not ready:
             self.running = False
             self.on_log("warn", "Nothing to run yet. Turn on a trigger that has a condition and an action.")
             self._set_state("off", "")
             return False
-        self.ready = {t["id"]: t for t in ready}
 
         lanes = {}
         for t in ready:
@@ -155,6 +156,11 @@ class Engine:
                         self._check_size(rect)
                     else:
                         pause = f"{name} has no picture yet"
+            if not pause and not self.bounds:
+                try:
+                    self.bounds = self.look.desktop()
+                except screen.GrabFailed:
+                    pause = "Waiting to see the screen"
             if not self.running:
                 return
             if pause:
@@ -165,8 +171,6 @@ class Engine:
                     self._release_keys()
                 self._set_state("waiting", pause)
             elif not self.go.is_set():
-                if not self.bounds:
-                    self.bounds = self.look.desktop()
                 self.cancel.value = 0
                 self.go.set()
                 self._set_state("running", "")
@@ -188,16 +192,26 @@ class Engine:
 
     def _lane(self, triggers):
         lane = {"last": time.monotonic()}
-        memory = {t["id"]: {"ready_at": 0.0, "fired_at": None} for t in triggers}
+        memory = {t["id"]: {"ready_at": 0.0} for t in triggers}
         while self._wait_ready():
             epoch = self.epoch
             for t in triggers:
                 if not self.running or self.epoch != epoch:
                     break
                 if not self.enabled[t["id"]] or time.monotonic() < memory[t["id"]]["ready_at"]:
+                    self._forget_frames(t["conditions"], memory[t["id"]])
                     continue
                 try:
                     ok, found = self._check(t, memory[t["id"]], lane)
+                    self._blind = False
+                except screen.GrabFailed:
+                    # Windows hides the screen while it's locked or asks for admin.
+                    if not self._blind:
+                        self._blind = True
+                        self.on_log("warn", "The screen can't be seen right now. Still trying.")
+                    self._forget_frames(t["conditions"], memory[t["id"]])
+                    time.sleep(0.2)
+                    continue
                 except Exception as error:
                     self.on_log("error", f"\"{t['name']}\" was turned off: {error}")
                     self.enabled[t["id"]] = False
@@ -206,11 +220,19 @@ class Engine:
                     continue
                 self._consume(t, memory[t["id"]])
                 self._fire(t, found, epoch)
+                self._forget_frames(t["conditions"], memory[t["id"]])
                 lane["last"] = time.monotonic()
                 memory[t["id"]]["ready_at"] = lane["last"] + t["cooldown"] / 1000.0
             time.sleep(SCAN_GAP)
 
     def _run_once(self, t):
+        try:
+            self._try_steps(t)
+        except Exception as error:
+            self.on_log("error", f"\"{t['name']}\" hit a problem: {error}")
+        self.stop("Test finished.")
+
+    def _try_steps(self, t):
         if self._wait_ready():
             looks = [c for c in t["conditions"] if c["type"] in model.SCREEN_CONDITIONS and not c["not"]]
             found, give_up, memories = None, time.monotonic() + 3, {}
@@ -227,7 +249,6 @@ class Engine:
                 self.on_log("warn", f"\"{t['name']}\" didn't find anything on screen, so it had nowhere to click.")
             else:
                 self._fire(t, found, self.epoch)
-        self.stop("Test finished.")
 
     def _fire(self, t, found, epoch, depth=0):
         self.fired[t["id"]] += 1
@@ -253,16 +274,18 @@ class Engine:
         results = []
         needs_spot = any(a.get("where") == "found" for a in t["actions"])
         # Cheap checks first, so the screen is only searched when it matters.
-        for c in sorted(t["conditions"], key=lambda c: c["type"] in model.SCREEN_CONDITIONS):
+        conditions = sorted(t["conditions"], key=lambda c: c["type"] in model.SCREEN_CONDITIONS)
+        for i, c in enumerate(conditions):
             if c["type"] in model.SCREEN_CONDITIONS:
                 ok, spot, _ = self.look_for(c, memory.setdefault(c["id"], {}))
                 if ok and not c["not"] and found is None:
                     found = spot
             else:
-                ok = self._check_other(c, memory, lane)
+                ok = self._check_other(c, memory.setdefault(c["id"], {}), lane)
             ok = ok != c["not"]
             results.append(ok)
             if t["match"] == "all" and not ok:
+                self._forget_frames(conditions[i + 1:], memory)
                 return False, None
             if t["match"] == "any" and ok and (found or not needs_spot):
                 return True, found
@@ -274,7 +297,7 @@ class Engine:
         if kind == "always":
             return True
         if kind == "timer":
-            since = memory["fired_at"]
+            since = memory.get("fired_at")
             if since is None:
                 return c["instant"] or now - self.started >= c["seconds"]
             return now - since >= c["seconds"]
@@ -286,19 +309,34 @@ class Engine:
             today = datetime.datetime.now()
             due = model.parse_time(c["time"])
             minute = today.hour * 60 + today.minute
-            return minute == due and memory.get("day") != today.date()
+            return minute == due and (c["not"] or memory.get("day") != today.date())
         if kind == "variable":
             return compare(self.vars.get(c["name"], "0"), c["op"], c["value"])
         raise ValueError(f"unknown condition {kind}")
 
     def _consume(self, t, memory):
-        """Reset timers and counts once the trigger has fired."""
-        memory["fired_at"] = time.monotonic()
+        """Reset the timers, counts and times of day that made the trigger fire.
+
+        Each condition keeps its own memory, so two timers don't mix, and one
+        that wasn't due yet keeps going.
+        """
         for c in t["conditions"]:
-            if c["type"] == "count":
-                memory["count"] = self.fired.get(c["trigger"], 0)
-            if c["type"] == "clock":
-                memory["day"] = datetime.date.today()
+            if c["type"] not in ("timer", "count", "clock"):
+                continue
+            own = memory.setdefault(c["id"], {})
+            if c["type"] == "timer" and (c["not"] or self._check_other(c, own, None)):
+                own["fired_at"] = time.monotonic()
+            elif c["type"] == "count" and self._check_other(c, own, None):
+                own["count"] = self.fired.get(c["trigger"], 0)
+            elif c["type"] == "clock" and self._check_other(c, own, None):
+                own["day"] = datetime.date.today()
+
+    @staticmethod
+    def _forget_frames(conditions, memory):
+        """Movement is only compared between looks in a row. An older picture
+        would show the trigger's own click as movement."""
+        for c in conditions:
+            memory.get(c["id"], {}).pop("frame", None)
 
     def _region(self, region):
         """A saved region (or the whole game) in screen coordinates."""
@@ -311,8 +349,10 @@ class Engine:
         """Check one screen condition: (matches, spot, plain words)."""
         ox, oy = self.origin
         if c["type"] == "pixel":
-            x, y = c["point"][0] + ox, c["point"][1] + oy
-            pixel = self.look.grab((x, y, 1, 1))[0, 0]
+            area = self._region((*c["point"], 1, 1))
+            if area is None:
+                return False, None, "That pixel is off the screen."
+            pixel = self.look.grab(area)[0, 0]
             want = screen.hex_to_bgr(c["color"])
             off = max(abs(int(a) - b) for a, b in zip(pixel, want))
             return off <= c["tolerance"], tuple(c["point"]), \
@@ -329,7 +369,8 @@ class Engine:
         if c["type"] == "image":
             template = self._template(c["image"])
             score, x, y = screen.find_image(frame, template)
-            return score * 100 >= c["confidence"], spot(x, y), f"The best match is {score * 100:.0f}%."
+            # Rounded like the words, because even a perfect match can be 99.9999%.
+            return round(score * 100) >= c["confidence"], spot(x, y), f"The best match is {score * 100:.0f}%."
         if c["type"] == "color":
             percent, x, y = screen.find_color(frame, c["color"], c["tolerance"])
             return percent > 0 and percent >= c["percent"], spot(x, y), \
@@ -432,11 +473,19 @@ class Engine:
         elif kind == "move":
             spot = self._spot(a, found)
             if spot:
-                win.move_mouse(*spot)
+                self._take_mouse(epoch)
+                try:
+                    win.move_mouse(*spot)
+                finally:
+                    self._mouse.release()
         elif kind == "drag":
             self._drag(self._screen(a["point"]), self._screen(a["to"]), a["ms"] / 1000.0, epoch)
         elif kind == "scroll":
-            win.scroll(a["amount"])
+            self._take_mouse(epoch)
+            try:
+                win.scroll(a["amount"])
+            finally:
+                self._mouse.release()
         elif kind == "sound":
             win.play_sound(a["sound"])
         elif kind == "macro":
@@ -451,8 +500,17 @@ class Engine:
             raise Interrupted
 
     def _key(self, vk, down):
-        self.win.key_event(vk, down)
-        (self.held.add if down else self.held.discard)(vk)
+        if not down:
+            self.win.key_event(vk, False)
+            self.held.discard(vk)
+            return
+        self.held.add(vk)
+        self.win.key_event(vk, True)
+        # A stop or pause can land in the middle. It must not leave the key down.
+        if vk not in self.held or not self.running or not self.go.is_set():
+            self.held.discard(vk)
+            self.win.key_event(vk, False)
+            raise Interrupted
 
     def _press(self, keys, hold, epoch):
         codes = self.win.parse_keys(keys)
