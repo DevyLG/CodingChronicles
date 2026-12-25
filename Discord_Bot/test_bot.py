@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import os
 import random
+from contextlib import asynccontextmanager
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +16,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, giveaways, siegeroulette, tempvoice, tournament, utility
+from cogs import announcements, antispam, autoroles, checkpoint, giveaways, siegeroulette, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -44,6 +45,66 @@ def db(tmp_path):
     database = DatabaseManager(str(tmp_path / "test.db"))
     asyncio.run(database.init_db())
     return database
+
+@asynccontextmanager
+async def running_bot(tmp_path):
+    """The whole bot with every feature loaded and an empty database, but never connected to Discord."""
+    bot = main.MyBot(command_prefix="!", intents=discord.Intents.all())
+    await bot._async_setup_hook()
+    bot._connection.user = MagicMock(id=BOT, mention="<@99>")
+    bot.db = DatabaseManager(str(tmp_path / "bot.db"))
+    await bot.db.init_db()
+    await bot.load_data()
+    await bot.load_cogs()
+    assert not bot.failed_extensions
+    try:
+        yield bot
+    finally:
+        for name in list(bot.cogs):
+            await bot.remove_cog(name)
+
+async def happens(bot, event, *args):
+    """Tells every feature about something that happened on Discord, all at once like discord.py does."""
+    await asyncio.gather(*(listener(*args) for cog in bot.cogs.values() for name, listener in cog.get_listeners() if name == event))
+
+def make_channel(channel_id=CHANNEL):
+    return MagicMock(id=channel_id, parent_id=None, mention=f"<#{channel_id}>", send=AsyncMock(), delete_messages=AsyncMock())
+
+def make_guild(*channels):
+    guild = MagicMock(
+        id=GUILD, owner_id=0, unavailable=False, ban=AsyncMock(), member_count=5, members_here=set(),
+        me=MagicMock(id=BOT, top_role=Role("bot", 50))
+    )
+    guild.name = "Test Server"
+    guild.get_channel = {channel.id: channel for channel in channels}.get
+    guild.get_member = lambda user_id: next((m for m in guild.members_here if m.id == user_id), None)
+    return guild
+
+def make_member(guild, user_id=USER, permissions=None):
+    member = MagicMock(
+        spec=discord.Member, id=user_id, bot=False, guild=guild, roles=[], top_role=Role("member", 0), display_name="Sam",
+        mention=f"<@{user_id}>", guild_permissions=permissions or discord.Permissions.none(), created_at=discord.utils.utcnow(),
+        send=AsyncMock(), timeout=AsyncMock(), kick=AsyncMock(), edit=AsyncMock(), add_roles=AsyncMock(), voice=None, timed_out_until=None
+    )
+    member.name = "sam"
+    member.is_timed_out.return_value = False
+    guild.members_here.add(member)
+    return member
+
+def make_message(author, channel, content, **extra):
+    message = MagicMock(
+        guild=author.guild, author=author, channel=channel, content=content, attachments=[], mentions=[], role_mentions=[],
+        delete=AsyncMock(), add_reaction=AsyncMock(), **extra
+    )
+    message.is_system.return_value = False
+    return message
+
+def was_deleted(message) -> bool:
+    bulk = [m for call in message.channel.delete_messages.call_args_list for m in call.args[0]]
+    return message.delete.called or message in bulk
+
+async def warnings_of(bot, member) -> list[str]:
+    return [reason for _, reason, _ in await bot.db.async_get_warnings(member.guild.id, member.id)]
 
 
 # --- Commands on Discord ---
@@ -235,9 +296,8 @@ def test_invites_edited_into_a_message_are_deleted(before, after, deleted):
         message = MagicMock(guild=guild, author=author, channel=channel, content=after, edited_at=discord.utils.utcnow())
         message.is_system.return_value = False
         cog = antispam.AntiSpamCog(bot)
-        for name, listener in cog.get_listeners():
-            if name == "on_raw_message_edit":
-                await listener(Obj(message=message, cached_message=Obj(content=before)))
+        bot.get_cog = {"AntiSpamCog": cog}.get
+        await checkpoint.CheckpointCog(bot).on_raw_message_edit(Obj(message=message, cached_message=Obj(content=before)))
         return channel.delete_messages.called
 
     assert asyncio.run(run()) is deleted
@@ -298,3 +358,97 @@ def test_a_lobby_owner_cannot_lock_the_bot_out():
         return channel.set_permissions.called
 
     assert asyncio.run(kick_the_bot()) is False
+
+
+# --- The checkpoint: every message gets at most one punishment ---
+
+TRAP = 7
+
+def test_spamming_a_blocked_word_gives_one_warning_for_each_reason(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.set_flag("antispam_guilds", GUILD, True)
+            channel = make_channel()
+            member = make_member(make_guild(channel))
+            messages = [make_message(member, channel, "badword here") for _ in range(8)]
+            for message in messages:
+                await happens(bot, "on_message", message)
+            return await warnings_of(bot, member), member, messages
+
+    warnings, member, messages = asyncio.run(run())
+    assert len(warnings) == 2 and "blocked word" in warnings[1] and "same message" in warnings[0]
+    assert member.send.call_count == 2 and member.timeout.call_count == 1
+    assert all(map(was_deleted, messages))
+
+def test_someone_caught_by_the_honeypot_is_only_banned(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.set_value("honeypot_channels", GUILD, TRAP)
+            trap = make_channel(TRAP)
+            member = make_member(make_guild(trap))
+            await happens(bot, "on_message", make_message(member, trap, "badword"))
+            return member, await warnings_of(bot, member)
+
+    member, warnings = asyncio.run(run())
+    assert member.guild.ban.call_count == 1
+    assert warnings == [] and not member.send.called
+
+@pytest.mark.parametrize("event", ["on_message", "on_raw_message_edit"])
+def test_a_muted_members_message_is_only_deleted(tmp_path, event):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.add_to("muted_members", GUILD, USER)
+            channel = make_channel()
+            member = make_member(make_guild(channel))
+            message = make_message(member, channel, "badword", edited_at=discord.utils.utcnow())
+            await happens(bot, event, message if event == "on_message" else Obj(message=message, cached_message=None))
+            return message, member, await warnings_of(bot, member)
+
+    message, member, warnings = asyncio.run(run())
+    assert message.delete.call_count == 1
+    assert warnings == [] and not member.send.called
+
+def test_a_blocked_word_edited_into_a_message_is_caught_but_a_link_preview_is_ignored(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            channel = make_channel()
+            member = make_member(make_guild(channel))
+            edited = make_message(member, channel, "badword", edited_at=discord.utils.utcnow())
+            preview = make_message(member, channel, "badword", edited_at=None)
+            same = make_message(member, channel, "badword", edited_at=discord.utils.utcnow())
+            await happens(bot, "on_raw_message_edit", Obj(message=preview, cached_message=None))
+            await happens(bot, "on_raw_message_edit", Obj(message=same, cached_message=Obj(content="badword")))
+            await happens(bot, "on_raw_message_edit", Obj(message=edited, cached_message=Obj(content="hi")))
+            return [was_deleted(m) for m in (preview, same, edited)]
+
+    assert asyncio.run(run()) == [False, False, True]
+
+def test_a_deleted_message_gets_no_vote_reactions_and_a_normal_one_does(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.toggle_channel_mode("reddit_mode_channels", CHANNEL)
+            channel = make_channel()
+            member = make_member(make_guild(channel))
+            messages = [make_message(member, channel, text) for text in ("badword", "nice picture")]
+            for message in messages:
+                await happens(bot, "on_message", message)
+            return [message.add_reaction.call_count for message in messages]
+
+    assert asyncio.run(run()) == [0, 2]
+
+def test_one_broken_check_does_not_switch_the_others_off(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("blocked_words", GUILD, "badword")
+            bot.honeypot_channels = None  # Makes the honeypot fail
+            channel = make_channel()
+            message = make_message(make_member(make_guild(channel)), channel, "badword")
+            await happens(bot, "on_message", message)
+            return was_deleted(message)
+
+    assert asyncio.run(run())

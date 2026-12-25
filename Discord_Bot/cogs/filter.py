@@ -3,6 +3,7 @@ from discord import app_commands
 from discord.ext import commands
 import logging
 import re
+import time
 import unicodedata
 from functools import lru_cache
 from itertools import groupby
@@ -11,6 +12,7 @@ from cogs.utils import check_is_allowed, is_exempt, send_log, truncate, try_send
 log = logging.getLogger("bot.filter")
 
 MAX_WORD_LENGTH = 100
+BURST_SECONDS = 30  # Blocked words this soon after a warning don't add another one
 
 # Lookalike characters accepted for each letter
 LEET = {
@@ -94,6 +96,7 @@ def find_blocked_words(content: str, words) -> list[str]:
 class FilterCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.recently_warned: dict[tuple[int, int], float] = {}
 
     filter_group = app_commands.Group(
         name="filter",
@@ -218,30 +221,25 @@ class FilterCog(commands.Cog):
 
     # --- Scanning ---
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        await self.scan_message(message)
-
-    @commands.Cog.listener()
-    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
-        """Re-checks edited messages, including ones too old to be cached."""
-        # Link previews and pins also raise this event; only real edits set edited_at
-        if payload.message.edited_at is None:
-            return
-        if payload.cached_message and payload.cached_message.content == payload.message.content:
-            return
-        await self.scan_message(payload.message)
-
-    async def scan_message(self, message: discord.Message):
+    async def check_message(self, message: discord.Message) -> bool:
+        """Deletes messages with blocked words and warns the author. Returns whether there was one."""
         guild, author = message.guild, message.author
-        if author.bot or not guild:
-            return
+        if author.bot:
+            return False
         words = self.bot.blocked_words.get(guild.id)
         if not words or is_exempt(self.bot, message):
-            return
+            return False
         matched = find_blocked_words(message.content, words)
         if not matched:
-            return
+            return False
+
+        # A burst gets one warning. Decided before anything is awaited, because messages can arrive at the same time
+        now = time.monotonic()
+        self.recently_warned = {key: warned for key, warned in self.recently_warned.items() if now - warned < BURST_SECONDS}
+        key = (guild.id, author.id)
+        is_repeat = key in self.recently_warned
+        if not is_repeat:
+            self.recently_warned[key] = now
 
         deleted = True
         try:
@@ -252,12 +250,13 @@ class FilterCog(commands.Cog):
             deleted = False
             log.warning("Could not delete a filtered message in %s: %s", guild.name, e)
 
-        await self.bot.db.async_add_warning(guild.id, author.id, self.bot.user.id, truncate(f"Auto-Mod: used blocked word(s): {', '.join(matched)}", 1000))
-        await try_send(author, embed=discord.Embed(
-            title="⚠️ Message Deleted" if deleted else "⚠️ Blocked Word",
-            description=truncate(f"Your message in **{guild.name}** contained blocked words: {', '.join(f'||{w}||' for w in matched)}\nThis was added to your warnings.", 4096),
-            color=discord.Color.red()
-        ))
+        if not is_repeat:
+            await self.bot.db.async_add_warning(guild.id, author.id, self.bot.user.id, truncate(f"Auto-Mod: used blocked word(s): {', '.join(matched)}", 1000))
+            await try_send(author, embed=discord.Embed(
+                title="⚠️ Message Deleted" if deleted else "⚠️ Blocked Word",
+                description=truncate(f"Your message in **{guild.name}** contained blocked words: {', '.join(f'||{w}||' for w in matched)}\nThis was added to your warnings.", 4096),
+                color=discord.Color.red()
+            ))
 
         embed = discord.Embed(title="🛡️ Word Filter", color=discord.Color.red(), timestamp=discord.utils.utcnow())
         embed.add_field(name="User", value=user_label(author), inline=False)
@@ -266,7 +265,10 @@ class FilterCog(commands.Cog):
         embed.add_field(name="Message", value=truncate(message.content, 1024), inline=False)
         if not deleted:
             embed.add_field(name="⚠️ Not deleted", value="I need the **Manage Messages** permission there.", inline=False)
+        if is_repeat:
+            embed.set_footer(text="No new warning, because they were just warned for this.")
         await send_log(self.bot, guild, embed)
+        return True
 
 async def setup(bot):
     await bot.add_cog(FilterCog(bot))

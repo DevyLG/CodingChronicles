@@ -350,25 +350,17 @@ class ModerationCog(commands.Cog):
         except discord.HTTPException:
             pass  # Tried again on their next voice update
 
-    @commands.Cog.listener()
-    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
-        """Stops muted members from speaking by editing their older messages."""
-        message = payload.message
-        if not message.guild or message.edited_at is None or not self.bot.is_muted(message.guild.id, message.author.id):
-            return
-        # Ignore events that don't change the text (e.g. pins and link previews)
-        if payload.cached_message and payload.cached_message.content == message.content:
-            return
-        await self.delete_quietly(message)
+    async def check_message(self, message: discord.Message) -> bool:
+        """Deletes what muted members write, also when they edit an older message. Returns whether the author is muted."""
+        if not self.bot.is_muted(message.guild.id, message.author.id):
+            return False
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        return True
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if not message.guild or message.author == self.bot.user:
-            return
-        if self.bot.is_muted(message.guild.id, message.author.id):
-            await self.delete_quietly(message)
-            return
-
+    async def add_vote_reactions(self, message: discord.Message):
         reactions = []
         if message.channel.id in self.bot.reddit_mode_channels:
             reactions += ["⬆️", "⬇️"]
@@ -379,12 +371,6 @@ class ModerationCog(commands.Cog):
                 await message.add_reaction(reaction)
         except discord.HTTPException:
             pass  # Deleted already, or the bot may not react here
-
-    async def delete_quietly(self, message: discord.Message):
-        try:
-            await message.delete()
-        except discord.HTTPException:
-            pass
 
 async def setup(bot):
     await bot.add_cog(ModerationCog(bot))

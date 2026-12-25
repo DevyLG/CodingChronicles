@@ -64,15 +64,15 @@ class HoneypotCog(commands.Cog):
         await interaction.response.send_message("✅ The honeypot is off. Posting in that channel is safe now, so remove the warning message.", ephemeral=True)
         await log_mod_action(interaction, "🍯 Honeypot Disabled")
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
+    async def check_message(self, message: discord.Message) -> bool:
+        """Bans whoever posts in the trap channel. Returns whether they were caught."""
         guild, author = message.guild, message.author
-        if not guild or self.bot.honeypot_channels.get(guild.id) != message.channel.id:
-            return
+        if self.bot.honeypot_channels.get(guild.id) != message.channel.id:
+            return False
         if author.bot or message.is_system() or author.id in (guild.owner_id, self.bot.dev_id):
-            return
+            return False
         if isinstance(author, discord.Member) and author.guild_permissions.administrator:
-            return
+            return False
 
         try:
             await message.delete()
@@ -86,6 +86,7 @@ class HoneypotCog(commands.Cog):
         if key not in self.recently_caught:
             self.recently_caught[key] = now
             await self.ban(guild, author)
+        return True
 
     async def ban(self, guild: discord.Guild, author: discord.Member):
         embed = discord.Embed(title="🚨 Honeypot Triggered", color=discord.Color.dark_red(), timestamp=discord.utils.utcnow())

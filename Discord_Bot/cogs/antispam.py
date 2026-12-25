@@ -126,45 +126,30 @@ class AntiSpamCog(commands.Cog):
         guild, author = message.guild, message.author
         if author.bot or not isinstance(author, discord.Member) or message.is_system():
             return True
-        # The honeypot and mutes deal with these themselves
-        if message.channel.id == self.bot.honeypot_channels.get(guild.id) or self.bot.is_muted(guild.id, author.id):
-            return True
         is_staff = author.id in (self.bot.dev_id, guild.owner_id) or author.guild_permissions.manage_messages or self.bot.has("bot_admins", guild.id, author.id)
         return is_staff or is_exempt(self.bot, message)
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if not message.guild or message.guild.id not in self.bot.antispam_guilds or self.is_ignored(message):
-            return
+    async def check_spam(self, message: discord.Message) -> bool:
+        """Punishes spammers. Returns whether the message was part of spam."""
+        if message.guild.id not in self.bot.antispam_guilds or self.is_ignored(message):
+            return False
         now = time.monotonic()
         key = (message.guild.id, message.author.id)
         if now - self.caught.get(key, -CLEANUP_SECONDS) < CLEANUP_SECONDS:
             await self.delete([message])
-            return
+            return True
 
         recent = self.recent.setdefault(key, deque(maxlen=50))
         recent.append((now, message_key(message), message))
         while now - recent[0][0] > REMEMBER_SECONDS:
             recent.popleft()
         reason = find_spam(message, list(recent), now)
-        if reason:
-            self.caught[key] = now
-            del self.recent[key]
-            await self.punish(message.author, [m for _, _, m in recent], reason)
-        elif message.guild.id in self.bot.invite_block_guilds:
-            await self.check_invites(message)
-
-    @commands.Cog.listener()
-    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
-        """Catches invites that are added to a message after it was sent."""
-        message = payload.message
-        if not message.guild or message.guild.id not in self.bot.antispam_guilds or message.guild.id not in self.bot.invite_block_guilds:
-            return
-        # Link previews and pins also raise this event; only real edits set edited_at
-        if message.edited_at is None or (payload.cached_message and payload.cached_message.content == message.content):
-            return
-        if not self.is_ignored(message):
-            await self.check_invites(message)
+        if not reason:
+            return False
+        self.caught[key] = now
+        del self.recent[key]
+        await self.punish(message.author, [m for _, _, m in recent], reason)
+        return True
 
     async def delete(self, messages: list[discord.Message]) -> bool:
         """Returns False if any message couldn't be deleted."""
@@ -226,13 +211,17 @@ class AntiSpamCog(commands.Cog):
                 return False
         return self.invites[code] not in (None, guild.id)
 
-    async def check_invites(self, message: discord.Message):
+    async def check_invites(self, message: discord.Message) -> bool:
+        """Deletes invites to other servers. Returns whether there was one."""
+        guild_id = message.guild.id
+        if guild_id not in self.bot.antispam_guilds or guild_id not in self.bot.invite_block_guilds or self.is_ignored(message):
+            return False
         codes = list(dict.fromkeys(INVITE.findall(message.content)))[:5]
         for code in codes:
             if await self.leads_elsewhere(code, message.guild):
                 break
         else:
-            return
+            return False
         deleted = await self.delete([message])
         if deleted:
             await try_send(message.author, f"🔗 Your message in **{message.guild.name}** was deleted, because invites to other servers aren't allowed there.")
@@ -243,6 +232,7 @@ class AntiSpamCog(commands.Cog):
         if not deleted:
             embed.add_field(name="⚠️ Not deleted", value="I need the **Manage Messages** permission there.", inline=False)
         await send_log(self.bot, message.guild, embed)
+        return True
 
     # --- Raids ---
 
