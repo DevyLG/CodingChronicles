@@ -183,6 +183,7 @@ class Role:
     def __init__(self, name, position):
         self.id = self.position = position
         self.name = name
+        self.mention = f"<@&{position}>"
 
     def is_default(self):
         return False
@@ -753,3 +754,41 @@ def test_settings_are_the_same_after_a_restart(tmp_path):
         "temp_generators": {31},
     }
     assert cleared == {"welcome_settings": {}, "enforced_names": {}, "temp_generators": {31}}
+
+
+# --- A giveaway from start to reroll ---
+
+def test_a_giveaway_can_be_started_entered_ended_and_rerolled(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            channel = make_channel()
+            channel.send.return_value = message = MagicMock(id=5, embeds=[discord.Embed()], edit=AsyncMock())
+            channel.fetch_message = AsyncMock(return_value=message)
+            guild = make_guild(channel)
+            guild.chunked, guild.get_channel_or_thread = False, guild.get_channel
+            bot.get_guild = lambda _: guild
+            fan_role = Role("fan", 3)
+
+            async def owner_uses(name, *options):
+                interaction = make_interaction(bot, user_id=77)
+                interaction.guild, guild.owner_id = guild, 77
+                cog, callback = command(bot, name)
+                await callback(cog, interaction, *options)
+                return interaction.followup.send.call_args.args[0]
+
+            replies = [await owner_uses("giveaway", "1h", 1, "Nitro", channel, fan_role)]
+            required = await bot.db.async_get_giveaway_requirement(1)
+            for user_id in (10, 11):
+                await bot.db.async_toggle_giveaway_entry(1, user_id)
+            await bot.get_cog("GiveawaysCog").giveaway_check_loop.coro(bot.get_cog("GiveawaysCog"))  # An hour hasn't passed
+            replies += [await owner_uses(*step) for step in (
+                ("giveaway_reroll", 1), ("giveaway_end", 1), ("giveaway_end", 1), ("giveaway_reroll", 1), ("giveaway_reroll", 1)
+            )]
+            return required, replies, [call.args[0] for call in channel.send.call_args_list if call.args]
+
+    required, replies, posts = asyncio.run(run())
+    assert required == 3
+    assert [reply[0] for reply in replies] == ["✅", "❌", "✅", "❌", "✅", "❌"]
+    assert replies[2] == "✅ Ended the giveaway for **Nitro**."
+    # Two people entered, so the reroll must pick the other one
+    assert len(posts) == 2 and sorted("<@10>" in post for post in posts) == [False, True]

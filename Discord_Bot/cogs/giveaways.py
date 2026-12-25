@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from cogs.utils import DURATION_HELP, SafeView, check_is_allowed, log_mod_action, parse_color, parse_duration, truncate
+from db_manager import Giveaway
 
 log = logging.getLogger("bot.giveaways")
 
@@ -145,12 +146,12 @@ class GiveawaysCog(commands.Cog):
     async def giveaway_end(self, interaction: discord.Interaction, giveaway: int):
         await interaction.response.defer(ephemeral=True)
         row = await self.bot.db.async_get_giveaway(giveaway, interaction.guild_id)
-        if not row or not row[8]:
+        if not row or not row.active:
             await interaction.followup.send("❌ That giveaway isn't running. Pick one from the list that pops up.", ephemeral=True)
             return
-        if await self.finish_giveaway(row[:8], int(time.time())):
-            await interaction.followup.send(f"✅ Ended the giveaway for **{row[4]}**.", ephemeral=True)
-            await log_mod_action(interaction, "🎉 Giveaway Ended Early", Prize=row[4])
+        if await self.finish_giveaway(row, int(time.time())):
+            await interaction.followup.send(f"✅ Ended the giveaway for **{row.prize}**.", ephemeral=True)
+            await log_mod_action(interaction, "🎉 Giveaway Ended Early", Prize=row.prize)
         else:
             await interaction.followup.send("⚠️ The giveaway is over, but I couldn't announce the winners. Check my permissions in that channel.", ephemeral=True)
 
@@ -163,13 +164,13 @@ class GiveawaysCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         db = self.bot.db
         row = await db.async_get_giveaway(giveaway, interaction.guild_id)
-        if not row or row[8]:
+        if not row or row.active:
             await interaction.followup.send("❌ That giveaway hasn't ended. Pick one from the list that pops up.", ephemeral=True)
             return
-        channel_id, prize, earlier = row[2], row[4], row[9]
+        prize, earlier = row.prize, row.winners
         entries = await db.async_get_giveaway_entries(giveaway)
         picked = self.pick_winners(interaction.guild, [user_id for user_id in entries if user_id not in earlier], winners)
-        channel = interaction.guild.get_channel_or_thread(channel_id)
+        channel = interaction.guild.get_channel_or_thread(row.channel_id)
         if not picked or not channel:
             await interaction.followup.send("❌ Nobody else entered who is still in the server." if channel else "❌ The giveaway's channel was deleted.", ephemeral=True)
             return
@@ -207,12 +208,12 @@ class GiveawaysCog(commands.Cog):
             return
         now = int(time.time())
         for giveaway in active_giveaways:
-            if giveaway[6] > now:
+            if giveaway.end_time > now:
                 continue
             try:
                 await self.finish_giveaway(giveaway, now)
             except Exception:
-                log.exception("Error ending giveaway %s", giveaway[0])
+                log.exception("Error ending giveaway %s", giveaway.giveaway_id)
 
     @giveaway_check_loop.before_loop
     async def before_giveaway_check(self):
@@ -224,12 +225,12 @@ class GiveawaysCog(commands.Cog):
             entries = [user_id for user_id in entries if guild.get_member(user_id)]
         return random.sample(entries, k=min(len(entries), count))
 
-    async def finish_giveaway(self, giveaway: tuple, now: int) -> bool:
+    async def finish_giveaway(self, giveaway: Giveaway, now: int) -> bool:
         """Picks and announces winners, retrying later if Discord is temporarily unavailable. Returns whether it was announced."""
-        giveaway_id, guild_id, channel_id, message_id, prize, winner_count, end_time, _ = giveaway
+        giveaway_id, prize, end_time = giveaway.giveaway_id, giveaway.prize, giveaway.end_time
         db = self.bot.db
 
-        guild = self.bot.get_guild(guild_id)
+        guild = self.bot.get_guild(giveaway.guild_id)
         if not guild or guild.unavailable:
             # Probably an outage; give up only once it has clearly been removed from the server
             if now - end_time > GIVE_UP_ON_SERVER:
@@ -240,12 +241,12 @@ class GiveawaysCog(commands.Cog):
         if not await db.async_end_giveaway(giveaway_id):
             return False
 
-        channel = guild.get_channel_or_thread(channel_id)
+        channel = guild.get_channel_or_thread(giveaway.channel_id)
         if not channel:
             return False
 
         entries = await db.async_get_giveaway_entries(giveaway_id)
-        winners = self.pick_winners(guild, entries, winner_count)
+        winners = self.pick_winners(guild, entries, giveaway.winner_count)
         if winners:
             mentions = ", ".join(f"<@{user_id}>" for user_id in winners)
             result = f"**Prize**: **{prize}**\n\n**Winner(s)**: {mentions}\n**Entries**: {len(entries)}"
@@ -270,7 +271,7 @@ class GiveawaysCog(commands.Cog):
         if task := self.footer_tasks.pop(giveaway_id, None):
             task.cancel()
         try:
-            message = await channel.fetch_message(message_id)
+            message = await channel.fetch_message(giveaway.message_id)
             embed = message.embeds[0] if message.embeds else discord.Embed()
             embed.title = "🎉 GIVEAWAY ENDED 🎉"
             embed.description = result

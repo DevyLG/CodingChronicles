@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from typing import NamedTuple
 
 log = logging.getLogger("bot.database")
 
@@ -127,7 +128,25 @@ CREATE TABLE IF NOT EXISTS reminders (
 );
 """
 
-GIVEAWAY_COLUMNS = "giveaway_id, guild_id, channel_id, message_id, prize, winner_count, end_time, required_role_id"
+class Giveaway(NamedTuple):
+    """One giveaway. The field names are the columns of its table."""
+    giveaway_id: int
+    guild_id: int
+    channel_id: int
+    message_id: int
+    prize: str
+    winner_count: int
+    end_time: int
+    required_role_id: int | None
+    active: int
+    winners_json: str | None
+
+    @property
+    def winners(self) -> list[int]:
+        """Everyone who has won so far, including rerolls."""
+        return json.loads(self.winners_json or "[]")
+
+GIVEAWAY_COLUMNS = ", ".join(Giveaway._fields)
 
 
 class DatabaseManager:
@@ -478,15 +497,13 @@ class DatabaseManager:
     async def async_update_giveaway_message(self, giveaway_id: int, message_id: int):
         await self._write("UPDATE giveaways SET message_id = ? WHERE giveaway_id = ?", (message_id, giveaway_id))
 
-    async def async_load_active_giveaways(self):
-        return await self._fetch(f"SELECT {GIVEAWAY_COLUMNS} FROM giveaways WHERE active = 1")
+    async def async_load_active_giveaways(self) -> list[Giveaway]:
+        return [Giveaway(*row) for row in await self._fetch(f"SELECT {GIVEAWAY_COLUMNS} FROM giveaways WHERE active = 1")]
 
-    async def async_get_giveaway(self, giveaway_id: int, guild_id: int):
-        """Returns (GIVEAWAY_COLUMNS..., active, previous winners) or None if it isn't from this server."""
-        row = await self._fetch_one(
-            f"SELECT {GIVEAWAY_COLUMNS}, active, winners_json FROM giveaways WHERE giveaway_id = ? AND guild_id = ?", (giveaway_id, guild_id)
-        )
-        return (*row[:-2], bool(row[-2]), json.loads(row[-1] or "[]")) if row else None
+    async def async_get_giveaway(self, giveaway_id: int, guild_id: int) -> Giveaway | None:
+        """Returns None if it isn't from this server."""
+        row = await self._fetch_one(f"SELECT {GIVEAWAY_COLUMNS} FROM giveaways WHERE giveaway_id = ? AND guild_id = ?", (giveaway_id, guild_id))
+        return Giveaway(*row) if row else None
 
     async def async_list_giveaways(self, guild_id: int, active: bool):
         """The latest 25 as (giveaway_id, prize)."""

@@ -11,13 +11,15 @@
 - **Non-Blocking I/O**: All database calls from Cogs or async events MUST use `async_*` wrapper methods on `self.bot.db`.
   - **Writes**: Use `self._write(sql, params)` for one statement, or `self._transact(work)` for several that must succeed or fail together. Both take the write lock, run off the event loop and roll back on errors.
   - **Reads**: Use `self._fetch(...)` or `self._fetch_one(...)`.
-- **In-Memory Settings**: Settings kept in memory are listed in the tables at the top of `db_manager.py`. Change them only through `bot.add_to`, `remove_from`, `set_value`, `clear_value`, `set_flag` or `toggle_channel_mode`, which update the database and memory together.
+- **In-Memory Settings**: Settings kept in memory are listed in the tables at the top of `db_manager.py`. Change them only through `bot.add_to`, `remove_from`, `set_value`, `clear_value`, `set_flag`, `toggle_channel_mode`, `set_enforced_name`, `remove_enforced_name` or `set_temp_generator`, which update the database and memory together.
 - **Multi-Tenant Scoping**: Every server-specific table and in-memory cache on `MyBot` (`self.bot.<cache>`) MUST be scoped by `guild_id` (e.g., `dict[int, set[int]]` or `PRIMARY KEY (guild_id, ...)`), never global flat sets.
 - **Schema Migrations**: Add new tables to `SCHEMA` with `CREATE TABLE IF NOT EXISTS`. Add new columns to existing tables in `_migrate()` with `add_column(...)`.
-- **JSON Persistence**: If external JSON files (like `siege_data.json`) are modified, writes must be atomic using `tempfile.NamedTemporaryFile` + `os.replace()` protected by an `asyncio.Lock()`.
+- **JSON Persistence**: If external JSON files (like `siege_data.json`) are modified, writes must be atomic using `tempfile.NamedTemporaryFile` + `os.replace()` protected by an `asyncio.Lock()`. The feature that uses the file loads and saves it, and never saves over a file it could not read.
 
 ## 3. Slash Commands & Permissions (`cogs/`)
 - **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Do not put `utils.py` logic into a Cog class.
+- **One Checkpoint**: `cogs/checkpoint.py` passes every message, edit and new member to the features in a fixed order, and stops at the first one that deals with it. Never add your own `on_message`, `on_raw_message_edit` or `on_member_join` listener to delete, punish or greet: write a method that returns whether it dealt with it, and add it to the lists at the top of that file. Listeners that only watch, like the audit log and raid counting, are fine.
+- **Mutes**: All of it lives in `cogs/mutes.py`. Other features use its `mute()` and `unmute()`, and `bot.is_muted()`.
 - **Context Decorators**: Every `@app_commands.command` MUST explicitly declare install and context scopes:
   - **Server/Moderation commands**:
     `@app_commands.allowed_installs(guilds=True, users=False)`

@@ -129,7 +129,7 @@ class MyBot(commands.Bot):
         async def giveaways():
             from cogs.giveaways import GiveawayView
             for giveaway in await self.db.async_load_active_giveaways():
-                self.add_view(GiveawayView(giveaway[0]))
+                self.add_view(GiveawayView(giveaway.giveaway_id))
 
         async def role_menus():
             from cogs.roles import RoleMenuView
