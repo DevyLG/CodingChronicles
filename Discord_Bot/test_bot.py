@@ -3,11 +3,13 @@
 Run with: python -m pytest   (needs: pip install pytest)
 """
 import asyncio
+import copy
 import datetime
 import importlib
 import json
 import os
 import random
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace as Obj
@@ -576,17 +578,19 @@ def test_a_damaged_siege_list_is_never_overwritten(tmp_path, damaged):
 
 def command(bot, name):
     """A slash command as (feature, function), wherever it lives."""
-    found = bot.tree.get_command(name)
+    found = next(c for c in bot.tree.walk_commands() if c.qualified_name == name)
     return found.binding, found.callback
 
-async def use(bot, name, member, *args, **options):
-    """A server owner uses a command on a member. Returns the reply."""
+async def use(bot, name, *options):
+    """The server owner uses a command, usually on a member. Returns the reply."""
     interaction = make_interaction(bot, user_id=77)
-    interaction.guild, interaction.guild.owner_id = member.guild, 77
+    interaction.guild = next((o.guild for o in options if isinstance(o, discord.Member)), None) or make_guild()
+    interaction.guild.owner_id = 77
+    interaction.user = make_member(interaction.guild, user_id=77)
     cog, callback = command(bot, name)
-    await callback(cog, interaction, member, *args, **options)
+    await callback(cog, interaction, *options)
     call = interaction.followup.send.call_args or interaction.response.send_message.call_args
-    return call.args[0]
+    return call.args[0] if call.args else None
 
 def in_voice(muted):
     return Obj(mute=muted, channel=make_channel(8))
@@ -694,3 +698,58 @@ def test_help_lists_every_feature_under_a_heading(tmp_path):
     pages = asyncio.run(run())
     assert "📦 Other" not in pages
     assert {"mute", "unmute", "voiceban", "purge"} <= {c.name for c in pages["🛡️ Moderation"]}
+
+
+# --- Saved settings: memory never runs ahead of the database ---
+
+async def save_name(bot, member):
+    await use(bot, "name change", member, "Sammy")
+
+async def forget_name(bot, member):
+    await use(bot, "name remove", member)
+
+@pytest.mark.parametrize("prepare, change, setting", [
+    (save_name, forget_name, "enforced_names"),
+    (None, save_name, "enforced_names"),
+])
+def test_a_nickname_change_that_cannot_be_saved_does_not_half_happen(tmp_path, prepare, change, setting):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            if prepare:
+                await prepare(bot, member)
+            before = copy.deepcopy(getattr(bot, setting))
+            bot.db._write = AsyncMock(side_effect=sqlite3.OperationalError("disk full"))
+            with pytest.raises(sqlite3.OperationalError):
+                await change(bot, member)
+            return before.get(GUILD) or {}, getattr(bot, setting).get(GUILD) or {}
+
+    before, after = asyncio.run(run())
+    assert before == after
+
+def test_settings_are_the_same_after_a_restart(tmp_path):
+    names = ("welcome_settings", "enforced_names", "temp_generators")
+
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            await save_name(bot, member)
+            await use(bot, "welcome setup", make_channel(WELCOME), "Hi", "Bye")
+            for channel_id in (30, 31):
+                await use(bot, "tempvoice setup", make_channel(channel_id))
+            await use(bot, "tempvoice remove", make_channel(30))
+            before = {name: getattr(bot, name) for name in names}
+        async with running_bot(tmp_path) as bot:
+            after = {name: copy.deepcopy(getattr(bot, name)) for name in names}
+            await use(bot, "welcome disable")
+            await forget_name(bot, member)
+        async with running_bot(tmp_path) as bot:
+            return before, after, {name: getattr(bot, name) for name in names}
+
+    before, after, cleared = asyncio.run(run())
+    assert before == after == {
+        "welcome_settings": {GUILD: {"channel_id": WELCOME, "welcome_msg": "Hi", "goodbye_msg": "Bye"}},
+        "enforced_names": {GUILD: {USER: ("Sammy", "enabled")}},
+        "temp_generators": {31},
+    }
+    assert cleared == {"welcome_settings": {}, "enforced_names": {}, "temp_generators": {31}}

@@ -69,10 +69,6 @@ class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members'
 
     # --- Commands ---
 
-    async def save(self, guild_id: int, user_id: int, nickname: str, state: str):
-        await self.bot.db.async_set_enforced_name(guild_id, user_id, nickname, state)
-        self.bot.enforced_names.setdefault(guild_id, {})[user_id] = (nickname, state)
-
     @app_commands.command(name="change", description="Sets a member's nickname and stops them from changing it.")
     @app_commands.describe(member="Whose nickname to set", name="The nickname they must keep")
     @app_commands.allowed_installs(guilds=True, users=False)
@@ -88,7 +84,7 @@ class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members'
             return
 
         await interaction.response.defer(ephemeral=True)
-        await self.save(interaction.guild_id, member.id, nickname, "enabled")
+        await self.bot.set_enforced_name(interaction.guild_id, member.id, nickname, "enabled")
         try:
             await member.edit(nick=nickname, reason=f"Nickname set by {interaction.user}")
             reply = f"✅ {member.mention} is now **{discord.utils.escape_markdown(nickname)}**."
@@ -107,10 +103,9 @@ class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members'
         # Takes any user, so people who left the server can be removed too
         if isinstance(member, discord.Member) and member.id != interaction.user.id and await deny_if_outranked(interaction, member):
             return
-        if self.bot.enforced_names.get(interaction.guild_id, {}).pop(member.id, None) is None:
+        if not await self.bot.remove_enforced_name(interaction.guild_id, member.id):
             await interaction.response.send_message(f"❌ {member.mention} doesn't have an enforced nickname.", ephemeral=True)
             return
-        await self.bot.db.async_remove_enforced_name(interaction.guild_id, member.id)
         await interaction.response.send_message(f"✅ {member.mention} can change their nickname again.", ephemeral=True)
 
     @app_commands.command(name="toggle", description="Turns enforcement on or off for one member, or sets the default.")
@@ -144,7 +139,7 @@ class NameEnforcerCog(commands.GroupCog, name="name", description="Lock members'
             await interaction.response.send_message(f"❌ {member.mention} doesn't have an enforced nickname. Set one with `/name change`.", ephemeral=True)
             return
         new_state = {"on": "enabled", "off": "disabled", "reset": "default"}[state]
-        await self.save(guild_id, member.id, saved[0], new_state)
+        await self.bot.set_enforced_name(guild_id, member.id, saved[0], new_state)
         await interaction.response.send_message(f"{member.mention}: {STATE_LABELS[new_state]}", ephemeral=True)
 
     @app_commands.command(name="server", description="The main switch for nickname enforcement in this server.")

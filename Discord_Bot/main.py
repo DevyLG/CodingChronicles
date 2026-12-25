@@ -69,7 +69,7 @@ class MyBot(commands.Bot):
         self.sync_task: asyncio.Task | None = None
 
         # --- Settings kept in memory (see the tables at the top of db_manager.py) ---
-        # Change these with add_to / remove_from / set_value / clear_value / set_flag so they are saved too.
+        # Change these with add_to / remove_from / set_value / clear_value / set_flag and the methods next to them so they are saved too.
         self.bot_admins: dict[int, set[int]] = {}
         self.muted_members: dict[int, set[int]] = {}
         self.voicebanned_members: dict[int, set[int]] = {}
@@ -224,6 +224,23 @@ class MyBot(commands.Bot):
         await self.db.async_set_channel_mode(name, channel_id, enabled)
         (channels.add if enabled else channels.discard)(channel_id)
         return enabled
+
+    async def set_enforced_name(self, guild_id: int, user_id: int, nickname: str, state: str):
+        await self.db.async_set_enforced_name(guild_id, user_id, nickname, state)
+        self.enforced_names.setdefault(guild_id, {})[user_id] = (nickname, state)
+
+    async def remove_enforced_name(self, guild_id: int, user_id: int) -> bool:
+        """Returns whether there was one."""
+        await self.db.async_remove_enforced_name(guild_id, user_id)
+        return self.enforced_names.get(guild_id, {}).pop(user_id, None) is not None
+
+    async def set_temp_generator(self, guild_id: int, channel_id: int, enabled: bool):
+        if enabled:
+            await self.db.async_add_temp_generator(channel_id, guild_id)
+            self.temp_generators.add(channel_id)
+        else:
+            await self.db.async_remove_temp_generator(channel_id)
+            self.temp_generators.discard(channel_id)
 
     # --- Shared checks ---
 

@@ -309,8 +309,7 @@ class TempVoiceCog(commands.GroupCog, name="tempvoice", description="Voice chann
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def setup_tempvoice(self, interaction: discord.Interaction, channel: discord.VoiceChannel):
-        await self.bot.db.async_add_temp_generator(channel.id, interaction.guild.id)
-        self.bot.temp_generators.add(channel.id)
+        await self.bot.set_temp_generator(interaction.guild_id, channel.id, True)
         
         embed = discord.Embed(
             title="🔊 Temp Voice Setup",
@@ -329,8 +328,7 @@ class TempVoiceCog(commands.GroupCog, name="tempvoice", description="Voice chann
             await interaction.response.send_message("❌ That isn't a join-to-create channel.", ephemeral=True)
             return
 
-        await self.bot.db.async_remove_temp_generator(channel.id)
-        self.bot.temp_generators.discard(channel.id)
+        await self.bot.set_temp_generator(interaction.guild_id, channel.id, False)
         
         embed = discord.Embed(
             title="🔊 Temp Voice Removed",

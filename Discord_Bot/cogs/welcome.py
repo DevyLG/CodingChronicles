@@ -39,10 +39,9 @@ class WelcomeCog(commands.GroupCog, name="welcome", description="Greet new membe
         goodbye_message: app_commands.Range[str, 1, 1000] = "Goodbye **{name}**, thanks for visiting **{server}**."
     ):
         await interaction.response.defer(ephemeral=True)
-        await self.bot.db.async_set_welcome_settings(interaction.guild_id, channel.id, welcome_message, goodbye_message)
-        self.bot.welcome_settings[interaction.guild_id] = {
+        await self.bot.set_value("welcome_settings", interaction.guild_id, {
             "channel_id": channel.id, "welcome_msg": welcome_message, "goodbye_msg": goodbye_message
-        }
+        })
         preview = discord.Embed(title="Preview", color=discord.Color.green())
         preview.add_field(name="Someone joins", value=truncate(format_message(welcome_message, interaction.user), 1024), inline=False)
         preview.add_field(name="Someone leaves", value=truncate(format_message(goodbye_message, interaction.user, mention=False), 1024), inline=False)
@@ -53,8 +52,7 @@ class WelcomeCog(commands.GroupCog, name="welcome", description="Greet new membe
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def welcome_disable(self, interaction: discord.Interaction):
-        await self.bot.db.async_disable_welcome_settings(interaction.guild_id)
-        self.bot.welcome_settings.pop(interaction.guild_id, None)
+        await self.bot.clear_value("welcome_settings", interaction.guild_id)
         await interaction.response.send_message("✅ Welcome and goodbye messages are off.", ephemeral=True)
 
     async def post(self, member: discord.Member, message_key: str, title: str, color: discord.Color, mention: bool):

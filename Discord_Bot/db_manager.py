@@ -14,7 +14,8 @@ BACKUP_PREFIX = "bot_database_"
 # --- What is kept in memory ---
 # Each entry maps an attribute of MyBot to the table behind it. Settings listed here are loaded at
 # startup and changed through MyBot.add_to / remove_from / set_value / clear_value / set_flag,
-# which update the database and the in-memory copy together.
+# which update the database and the in-memory copy together. Enforced nicknames and join-to-create
+# channels have a shape of their own, so MyBot has set_enforced_name and set_temp_generator for them.
 
 # {guild_id: {value, ...}}  ->  (table, value column)
 GUILD_SETS = {
@@ -36,6 +37,11 @@ GUILD_VALUES = {
     "mod_log_channels": ("mod_log_channels", "channel_id"),
     "joinshield_settings": ("joinshield_settings", "min_days"),
     "audit_log_enabled": ("audit_log_settings", "enabled"),
+}
+
+# {guild_id: {column: value, ...}}  ->  (table, value columns). Changed with set_value / clear_value too.
+GUILD_RECORDS = {
+    "welcome_settings": ("welcome_settings", ("channel_id", "welcome_msg", "goodbye_msg")),
 }
 
 # {guild_id, ...}  ->  table
@@ -308,6 +314,9 @@ class DatabaseManager:
                     data[name].setdefault(guild_id, set()).add(value)
             for name, (table, column) in GUILD_VALUES.items():
                 data[name] = dict(conn.execute(f"SELECT guild_id, {column} FROM {table}"))
+            for name, (table, columns) in GUILD_RECORDS.items():
+                rows = conn.execute(f"SELECT guild_id, {', '.join(columns)} FROM {table}")
+                data[name] = {guild_id: dict(zip(columns, values)) for guild_id, *values in rows}
             for name, table in GUILD_FLAGS.items():
                 data[name] = {guild_id for (guild_id,) in conn.execute(f"SELECT guild_id FROM {table}")}
             for name, mode in CHANNEL_MODES.items():
@@ -317,10 +326,6 @@ class DatabaseManager:
             data["enforced_names"] = {}
             for guild_id, user_id, nickname, state in conn.execute("SELECT guild_id, user_id, nickname, enforcement_state FROM enforced_names"):
                 data["enforced_names"].setdefault(guild_id, {})[user_id] = (nickname, state)
-            data["welcome_settings"] = {
-                guild_id: {"channel_id": channel_id, "welcome_msg": welcome, "goodbye_msg": goodbye}
-                for guild_id, channel_id, welcome, goodbye in conn.execute("SELECT guild_id, channel_id, welcome_msg, goodbye_msg FROM welcome_settings")
-            }
             data["tracked_messages"] = {
                 message_id for (message_id,) in conn.execute(
                     "SELECT message_id FROM role_menus UNION SELECT message_id FROM giveaways UNION SELECT message_id FROM polls"
@@ -339,11 +344,19 @@ class DatabaseManager:
         await self._write(f"DELETE FROM {table} WHERE guild_id = ? AND {column} = ?", (guild_id, value))
 
     async def async_set_value(self, name: str, guild_id: int, value):
-        table, column = GUILD_VALUES[name]
-        await self._write(f"INSERT OR REPLACE INTO {table} (guild_id, {column}) VALUES (?, ?)", (guild_id, value))
+        if name in GUILD_RECORDS:
+            table, columns = GUILD_RECORDS[name]
+            values = [value[column] for column in columns]
+        else:
+            table, column = GUILD_VALUES[name]
+            columns, values = (column,), [value]
+        await self._write(
+            f"INSERT OR REPLACE INTO {table} (guild_id, {', '.join(columns)}) VALUES (?{', ?' * len(columns)})", (guild_id, *values)
+        )
 
     async def async_clear_value(self, name: str, guild_id: int):
-        await self._write(f"DELETE FROM {GUILD_VALUES[name][0]} WHERE guild_id = ?", (guild_id,))
+        table = (GUILD_RECORDS.get(name) or GUILD_VALUES[name])[0]
+        await self._write(f"DELETE FROM {table} WHERE guild_id = ?", (guild_id,))
 
     async def async_set_flag(self, name: str, guild_id: int, enabled: bool):
         if enabled:
@@ -366,15 +379,6 @@ class DatabaseManager:
 
     async def async_remove_enforced_name(self, guild_id: int, user_id: int):
         await self._write("DELETE FROM enforced_names WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
-
-    async def async_set_welcome_settings(self, guild_id: int, channel_id: int, welcome_msg: str, goodbye_msg: str):
-        await self._write(
-            "INSERT OR REPLACE INTO welcome_settings (guild_id, channel_id, welcome_msg, goodbye_msg) VALUES (?, ?, ?, ?)",
-            (guild_id, channel_id, welcome_msg, goodbye_msg)
-        )
-
-    async def async_disable_welcome_settings(self, guild_id: int):
-        await self._write("DELETE FROM welcome_settings WHERE guild_id = ?", (guild_id,))
 
     # --- Bot-wide settings ---
 
