@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 import random
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, MagicMock
@@ -569,3 +570,127 @@ def test_a_damaged_siege_list_is_never_overwritten(tmp_path, damaged):
     text, replies = asyncio.run(change_operators(tmp_path, damaged, ("add_op", "attack", "Buck")))
     assert text == damaged
     assert "restart me" in replies[0]
+
+
+# --- Mutes ---
+
+def command(bot, name):
+    """A slash command as (feature, function), wherever it lives."""
+    found = bot.tree.get_command(name)
+    return found.binding, found.callback
+
+async def use(bot, name, member, *args, **options):
+    """A server owner uses a command on a member. Returns the reply."""
+    interaction = make_interaction(bot, user_id=77)
+    interaction.guild, interaction.guild.owner_id = member.guild, 77
+    cog, callback = command(bot, name)
+    await callback(cog, interaction, member, *args, **options)
+    call = interaction.followup.send.call_args or interaction.response.send_message.call_args
+    return call.args[0]
+
+def in_voice(muted):
+    return Obj(mute=muted, channel=make_channel(8))
+
+async def time_passes(bot, monkeypatch, seconds):
+    """Runs the timer that ends mutes as if it were later."""
+    now = time.time() + seconds
+    for cog in bot.cogs.values():
+        if hasattr(cog, "timed_mute_check_loop"):
+            with monkeypatch.context() as patch:
+                patch.setattr(time, "time", lambda: now)
+                await cog.timed_mute_check_loop.coro(cog)
+
+def test_a_timed_mute_ends_by_itself(tmp_path, monkeypatch):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            bot.get_guild = lambda _: member.guild
+            reply = await use(bot, "mute", member, "10m")
+            states = [bot.is_muted(GUILD, USER)]
+            for seconds in (500, 700):
+                await time_passes(bot, monkeypatch, seconds)
+                states.append(bot.is_muted(GUILD, USER))
+            left = member.timeout.call_args.args[0] - discord.utils.utcnow()
+            return reply, states, left.total_seconds(), await bot.db.async_get_timed_mutes()
+
+    reply, states, timeout, timers = asyncio.run(run())
+    assert reply.startswith("🤐 Muted")
+    assert states == [True, True, False] and timers == {}
+    assert 590 < timeout <= 601
+
+def test_a_mute_without_a_time_replaces_the_timer(tmp_path, monkeypatch):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            bot.get_guild = lambda _: member.guild
+            await use(bot, "mute", member, "10m")
+            await use(bot, "mute", member)
+            await time_passes(bot, monkeypatch, 86400)
+            return bot.is_muted(GUILD, USER)
+
+    assert asyncio.run(run())
+
+def test_mutes_survive_a_restart_until_someone_unmutes(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            await use(bot, "mute", member)
+        async with running_bot(tmp_path) as bot:
+            after_restart = bot.is_muted(GUILD, USER)
+            member.is_timed_out.return_value = True
+            await use(bot, "unmute", member)
+        async with running_bot(tmp_path) as bot:
+            return after_restart, bot.is_muted(GUILD, USER), member.timeout.call_args.args[0]
+
+    assert asyncio.run(run()) == (True, False, None)
+
+def test_a_voice_mute_is_lifted_the_next_time_they_join_voice(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            member.timeout.side_effect = discord_error(discord.Forbidden, 403)  # Like an administrator
+            member.voice = in_voice(muted=False)
+            await use(bot, "mute", member)
+            while_muted = member.edit.call_args.kwargs["mute"]
+            member.voice = None
+            await use(bot, "unmute", member)
+            for muted in (True, False):  # They join twice; only the first time needs anything
+                await happens(bot, "on_voice_state_update", member, Obj(channel=None), in_voice(muted))
+            return while_muted, member.edit.call_args.kwargs["mute"], member.edit.call_count
+
+    assert asyncio.run(run()) == (True, False, 2)
+
+def test_removing_a_timeout_by_hand_ends_the_mute(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            await use(bot, "mute", member, "10m")
+            before = MagicMock(display_name="Sam")
+            before.is_timed_out.return_value = True
+            await happens(bot, "on_member_update", before, member)
+            return bot.is_muted(GUILD, USER), await bot.db.async_get_timed_mutes()
+
+    assert asyncio.run(run()) == (False, {})
+
+def test_a_voice_banned_member_is_disconnected(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.add_to("voicebanned_members", GUILD, USER)
+            await bot.add_to("muted_members", GUILD, USER)
+            member = make_member(make_guild())
+            member.voice, member.move_to = in_voice(False), AsyncMock()
+            await happens(bot, "on_voice_state_update", member, Obj(channel=None), member.voice)
+            return member.move_to.call_args.args[0], member.edit.called
+
+    assert asyncio.run(run()) == (None, False)
+
+def test_help_lists_every_feature_under_a_heading(tmp_path):
+    """A new feature that isn't in HELP_CATEGORIES ends up under Other."""
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            interaction = make_interaction(bot, user_id=bot.dev_id)
+            return await bot.extensions["cogs.general"].help_pages(interaction)
+
+    pages = asyncio.run(run())
+    assert "📦 Other" not in pages
+    assert {"mute", "unmute", "voiceban", "purge"} <= {c.name for c in pages["🛡️ Moderation"]}

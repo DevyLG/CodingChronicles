@@ -8,7 +8,7 @@ log = logging.getLogger("bot.checkpoint")
 # punished twice for one message. Each is (feature, method, whether it also looks at edited messages).
 MESSAGE_CHECKS = (
     ("HoneypotCog", "check_message", False),
-    ("ModerationCog", "check_message", True),   # Muted members
+    ("MutesCog", "check_message", True),
     ("AntiSpamCog", "check_spam", False),
     ("FilterCog", "check_message", True),
     ("AntiSpamCog", "check_invites", True),
@@ -16,7 +16,7 @@ MESSAGE_CHECKS = (
 
 # What happens to a new member once Join Shield lets them stay, in this order
 WELCOME_STEPS = (
-    ("ModerationCog", "restore_mute"),
+    ("MutesCog", "restore_mute"),
     ("name", "enforce"),
     ("autorole", "give_roles"),
     ("welcome", "say_welcome"),

@@ -5,7 +5,7 @@ from cogs.utils import SafeView, check_is_allowed, truncate
 
 # Which features /help lists under each heading. The commands and descriptions come from the commands themselves.
 HELP_CATEGORIES = {
-    "🛡️ Moderation": ("ModerationCog", "WarningsCog", "FilterCog"),
+    "🛡️ Moderation": ("MutesCog", "ModerationCog", "WarningsCog", "FilterCog"),
     "🔒 Server Protection": ("AntiSpamCog", "ProtectionCog", "HoneypotCog", "AuditLogCog"),
     "👑 Server Setup": ("AdminCog", "AnnouncementsCog", "welcome", "RolesCog", "autorole", "name"),
     "🎫 Tickets": ("ticket",),
