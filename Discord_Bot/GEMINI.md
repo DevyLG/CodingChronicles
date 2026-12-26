@@ -24,9 +24,10 @@
   - **Server/Moderation commands**:
     `@app_commands.allowed_installs(guilds=True, users=False)`
     `@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)`
-  - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/siegeroulette dashboard`):
+  - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/teams`, `/siegeroulette dashboard`):
     `@app_commands.allowed_installs(guilds=True, users=True)`
     `@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)`
+- **Replying in Portable Commands**: They also run in servers and group chats the bot isn't in, where `channel.send`, voice states and the member list don't work. Answer through the interaction (`response` or `followup`), as `cogs/squads.py` does.
 - **Command Groups**: Discord ignores install and context scopes on subcommands. Declare them on the `GroupCog` class or in `app_commands.Group(...)` as well.
 - **Authorization**: Restricted commands must use `@check_is_allowed()` from `cogs.utils` (which validates `bot.dev_id`, `guild.owner_id`, or `bot.bot_admins`), or `@check_is_owner()`, `@check_is_server_admin()` or `@check_is_dev()`. Use checks instead of `if` statements in the command, because `/help` uses them to decide what to show.
 - **Role Hierarchy Safety**: Any command or button that assigns/removes roles MUST verify:

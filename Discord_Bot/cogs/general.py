@@ -11,7 +11,7 @@ HELP_CATEGORIES = {
     "🎫 Tickets": ("ticket",),
     "🔊 Temporary Voice": ("tempvoice",),
     "🎉 Community": ("PollsCog", "GiveawaysCog", "RemindersCog", "TournamentCog"),
-    "🎯 Games & Tools": ("SiegeRouletteCog", "UtilityCog", "GeneralCog"),
+    "🎯 Games & Tools": ("SquadsCog", "SiegeRouletteCog", "UtilityCog", "GeneralCog"),
 }
 
 # What the bot needs in a server, and what stops working without it

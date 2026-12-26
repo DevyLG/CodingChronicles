@@ -62,7 +62,7 @@ The bot runs on slash commands, and `/help` lists the ones you can use.
 - **Protection:** anti-spam, raid protection, a honeypot for spam bots and an audit log
 - **Server setup:** welcome messages, role menus, auto-roles and locked nicknames
 - **Community:** tickets, temporary voice channels, polls, giveaways, reminders and tournaments
-- **Fun:** dice, coin flips, random teams and a Rainbow Six Siege strat roulette
+- **Fun:** dice, coin flips, random teams your friends can join with a button, and a Rainbow Six Siege roulette the whole squad can roll together
 
 To run your own, you need Python 3.12 or newer and a bot from the [Discord Developer Portal](https://discord.com/developers/applications) with all three privileged intents turned on.
 

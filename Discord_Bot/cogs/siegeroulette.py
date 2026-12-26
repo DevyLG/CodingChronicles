@@ -99,7 +99,7 @@ siege = SiegeList()
 
 NOT_LOADED = "❌ I couldn't read `siege_data.json` when I started, so I won't change it. Repair the file, then restart me."
 
-def generate_loadout(op_name: str, side: str) -> str:
+def pick_loadout(op_name: str, side: str) -> tuple[str, str, str, str]:
     """Picks random weapons this operator really has, a gadget and a challenge."""
     loadout = OPERATOR_LOADOUTS.get(op_name)
     default_gadgets = ATTACKER_GADGETS if side == "attack" else DEFENDER_GADGETS
@@ -107,11 +107,20 @@ def generate_loadout(op_name: str, side: str) -> str:
         # Added with /siegeroulette add_op, so its real weapons aren't known
         loadout = {"primaries": ["Assault Rifle", "Shotgun", "Marksman Rifle", "SMG"], "secondaries": ["Handgun", "Machine Pistol"]}
     return (
+        rng.choice(loadout.get("primaries") or ["Standard Primary"]),
+        rng.choice(loadout.get("secondaries") or ["Standard Secondary"]),
+        rng.choice(loadout.get("gadgets") or default_gadgets),
+        rng.choice(CHALLENGES)
+    )
+
+def generate_loadout(op_name: str, side: str) -> str:
+    primary, secondary, gadget, challenge = pick_loadout(op_name, side)
+    return (
         f"👤 **Operator**: **{op_name}**\n"
-        f"🔫 **Primary Weapon**: **{rng.choice(loadout.get('primaries') or ['Standard Primary'])}**\n"
-        f"🔫 **Secondary Weapon**: **{rng.choice(loadout.get('secondaries') or ['Standard Secondary'])}**\n"
-        f"🎒 **Gadget**: **{rng.choice(loadout.get('gadgets') or default_gadgets)}**\n"
-        f"⚠️ **Challenge**: {rng.choice(CHALLENGES)}"
+        f"🔫 **Primary Weapon**: **{primary}**\n"
+        f"🔫 **Secondary Weapon**: **{secondary}**\n"
+        f"🎒 **Gadget**: **{gadget}**\n"
+        f"⚠️ **Challenge**: {challenge}"
     )
 
 # --- Short-term memory, shared by every dashboard and lost on restart ---
@@ -142,15 +151,14 @@ async def show_result(interaction: discord.Interaction, title: str, description:
     await interaction.response.send_message(embed=embed, view=PostToSquadView(embed), ephemeral=True)
 
 async def post_to_channel(interaction: discord.Interaction, embed: discord.Embed) -> str | None:
-    """Shares a result in the channel. Returns what went wrong, if anything."""
-    channel = interaction.channel
-    if not channel:
-        return "❌ I can't see this channel, so I can't post here."
+    """Shares a result in the channel, after the interaction was deferred. Returns what went wrong, if anything."""
     try:
-        message = await channel.send(embed=embed)
-    except discord.Forbidden:
-        return "❌ I can't post here. I need **View Channel**, **Send Messages** and **Embed Links** in this channel."
-    posted_messages.setdefault(channel.id, collections.deque(maxlen=50)).append(message.id)
+        # As a reply to the click, because that also works in servers and group chats the bot isn't in
+        message = await interaction.followup.send(embed=embed, wait=True)
+    except discord.HTTPException as e:
+        log.warning("Could not share a roll: %s", e)
+        return "❌ I couldn't post here. Try again in a moment."
+    posted_messages.setdefault(interaction.channel_id, collections.deque(maxlen=50)).append(message.id)
     return None
 
 # --- Interface ---
@@ -210,7 +218,8 @@ class SiegeRouletteView(SafeView):
             description=(
                 "Let the bot pick your strat or operator.\n\n"
                 "🔒 Only you see what you roll.\n"
-                "📢 Use **Post to Squad** to share your latest roll in chat."
+                "📢 Use **Post to Squad** to share your latest roll in chat.\n"
+                "🤝 Use **Squad Roll** to roll together with your friends."
             ),
             color=0x202225
         )
@@ -266,6 +275,10 @@ class SiegeRouletteView(SafeView):
         if not error and last_results.get(interaction.user.id) is embed:
             del last_results[interaction.user.id]  # Each roll is shared once
         await interaction.followup.send(error or "📢 Posted your latest roll.", ephemeral=True)
+
+    @discord.ui.button(label="Squad Roll", style=discord.ButtonStyle.success, emoji="🤝", row=2, custom_id="siege_btn_squad_roll")
+    async def btn_squad_roll(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.client.get_cog("SquadsCog").open_for(interaction)
 
     @discord.ui.button(label="Clear Rolls", style=discord.ButtonStyle.secondary, emoji="🧹", row=2, custom_id="siege_btn_clear_spam")
     async def btn_clear_spam(self, interaction: discord.Interaction, button: discord.ui.Button):

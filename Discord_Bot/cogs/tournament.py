@@ -6,6 +6,7 @@ import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.utils import clean_name, number_repeats
 
 MAX_TEAMS = 32
 MAX_TEAM_SIZE = 10
@@ -72,17 +73,6 @@ class Bracket:
 # A tournament's state is a small dict saved as JSON:
 #   title, team_size, shuffle, players (names), signups ({user_id: name} or None), teams (lists of names),
 #   results ([round, match, side]), selected ([round, match] or None), cancelled
-
-def clean_name(name: str) -> str:
-    return " ".join(name.split())[:NAME_LENGTH]
-
-def number_repeats(names: list[str]) -> list[str]:
-    """Two people can share a display name; adds a number so both can be told apart."""
-    seen, result = {}, []
-    for name in names:
-        seen[name] = seen.get(name, 0) + 1
-        result.append(name if seen[name] == 1 else f"{name[:NAME_LENGTH - 5]} ({seen[name]})")
-    return result
 
 def make_teams(players: list[str], team_size: int, shuffle: bool) -> list[list[str]]:
     """Splits players into the fewest teams that respect team_size, keeping sizes as even as possible."""
@@ -275,12 +265,12 @@ def apply_action(state: dict, action: str, arg: str, user: discord.abc.User):
                 raise ActionError("✅ You're already signed up.")
             if player_error(len(signups) + 1, state["team_size"]) and len(signups) + 1 > state["team_size"]:
                 raise ActionError("❌ This tournament is full.")
-            signups[str(user.id)] = clean_name(user.display_name) or str(user.id)
+            signups[str(user.id)] = clean_name(user.display_name, NAME_LENGTH) or str(user.id)
         elif action == "leave":
             if signups.pop(str(user.id), None) is None:
                 raise ActionError("ℹ️ You aren't signed up.")
         elif action == "start":
-            players = number_repeats(list(signups.values()))
+            players = number_repeats(list(signups.values()), NAME_LENGTH)
             if error := player_error(len(players), state["team_size"]):
                 raise ActionError(error)
             state["players"] = players
@@ -404,16 +394,16 @@ class TournamentCog(commands.Cog):
             if not member or not member.voice or not member.voice.channel:
                 await interaction.response.send_message("❌ Join a voice channel in this server first, then try again.", ephemeral=True)
                 return
-            roster = [clean_name(m.display_name) or str(m.id) for m in member.voice.channel.members if not m.bot]
+            roster = [clean_name(m.display_name, NAME_LENGTH) or str(m.id) for m in member.voice.channel.members if not m.bot]
 
         if players:
-            typed = [clean_name(p) for p in players.replace(";", ",").replace("\n", ",").split(",")]
+            typed = [clean_name(p, NAME_LENGTH) for p in players.replace(";", ",").replace("\n", ",").split(",")]
             # Skip repeats, including people already added from voice
             for player in typed:
                 if player and player not in roster:
                     roster.append(player)
 
-        roster = number_repeats(roster)
+        roster = number_repeats(roster, NAME_LENGTH)
 
         open_signups = not players and not use_voice
         if not open_signups and (error := player_error(len(roster), team_size)):

@@ -121,6 +121,17 @@ def split_names(text: str) -> list[str]:
     """Splits a typed list on commas, semicolons and new lines."""
     return [name for part in re.split(r"[,;\n]", text) if (name := " ".join(part.split()))]
 
+def clean_name(name: str, limit: int) -> str:
+    return " ".join(name.split())[:limit].strip()
+
+def number_repeats(names: list[str], limit: int) -> list[str]:
+    """Two people can share a display name; adds a number so both can be told apart."""
+    seen, result = {}, []
+    for name in names:
+        seen[name] = seen.get(name, 0) + 1
+        result.append(name if seen[name] == 1 else f"{name[:limit - 5]} ({seen[name]})")
+    return result
+
 def user_label(user: discord.abc.User) -> str:
     return f"{user.mention} ({user} / {user.id})"
 

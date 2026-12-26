@@ -21,7 +21,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, checkpoint, giveaways, siegeroulette, tempvoice, tournament, utility
+from cogs import announcements, antispam, autoroles, checkpoint, giveaways, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -343,12 +343,13 @@ def test_a_roll_that_could_not_be_shared_can_be_shared_again():
         view = siegeroulette.SiegeRouletteView(None)
         siegeroulette.last_results[USER] = discord.Embed(title="Roll")
         interaction = make_interaction()
-        interaction.channel.send = AsyncMock(side_effect=[discord_error(discord.Forbidden, 403), Obj(id=1)])
+        # Each click sends the roll, then tells the user how it went
+        interaction.followup.send = AsyncMock(side_effect=[discord_error(discord.Forbidden, 403), None, Obj(id=1), None])
         for _ in range(2):
             await view.btn_post_squad.callback(interaction)
         return interaction.followup.send.call_args_list
 
-    replies = [call.args[0] for call in asyncio.run(share_twice())]
+    replies = [call.args[0] for call in asyncio.run(share_twice()) if call.args]
     assert len(replies) == 2 and replies[1].startswith("📢")
 
 
@@ -792,3 +793,261 @@ def test_a_giveaway_can_be_started_entered_ended_and_rerolled(tmp_path):
     assert replies[2] == "✅ Ended the giveaway for **Nitro**."
     # Two people entered, so the reroll must pick the other one
     assert len(posts) == 2 and sorted("<@10>" in post for post in posts) == [False, True]
+
+
+# --- Squads: /teams and Squad Roll ---
+
+def squad_of(count, **options):
+    return squads.new_squad(USER, {str(i): f"Player {i}" for i in range(1, count + 1)}, **options)
+
+def sizes(state) -> list[int]:
+    return sorted(map(len, state["teams"]))
+
+@pytest.mark.parametrize("players, options, expected", [
+    (6, {}, [3, 3]), (7, {}, [3, 4]), (2, {}, [1, 1]), (10, {"team_count": 3}, [3, 3, 4]), (7, {"team_size": 3}, [2, 2, 3]), (2, {"team_count": 5}, [1, 1])
+])
+def test_teams_are_as_even_as_possible(players, options, expected):
+    state = squad_of(players, **options)
+    squads.split(state)
+    assert sizes(state) == expected
+    assert sorted(key for team in state["teams"] for key in team) == sorted(state["players"])
+
+@pytest.mark.parametrize("players", [3, 4, 6])
+def test_splitting_again_never_gives_the_same_teams(players):
+    state = squad_of(players)
+    squads.split(state)
+    for _ in range(100):
+        before = {frozenset(team) for team in state["teams"]}
+        squads.split(state)
+        assert {frozenset(team) for team in state["teams"]} != before
+
+def test_a_latecomer_joins_the_smaller_team_and_nobody_else_moves():
+    state = squad_of(5)
+    squads.split(state)
+    squads.roll(state)
+    before = copy.deepcopy(state["teams"])
+    squads.add_player(state, "50", "Late")
+    small = min((0, 1), key=lambda i: len(before[i]))
+    assert state["teams"][small] == [*before[small], "50"] and state["teams"][1 - small] == before[1 - small]
+    assert state["picks"]["50"]["op"] in squads.siege.pools[f"{state['sides'][small]}_ops"]
+
+@pytest.fixture
+def siege_pools(monkeypatch):
+    with open(siegeroulette.SIEGE_FILE, encoding="utf-8") as f:
+        pools = json.load(f)
+    monkeypatch.setattr(squads.siege, "pools", pools)
+    return pools
+
+def ops_on(state, index) -> list[str]:
+    return [state["picks"][key]["op"] for key in state["teams"][index]]
+
+def test_two_teams_swap_sides_every_round_and_never_share_an_operator(siege_pools):
+    state = squad_of(10)
+    squads.split(state)
+    for number in range(1, 40):
+        squads.roll(state)
+        assert state["round"] == number
+        assert state["sides"] == (["attack", "defense"] if number % 2 else ["defense", "attack"])
+        for index, side in enumerate(state["sides"]):
+            assert set(ops_on(state, index)) <= set(siege_pools[f"{side}_ops"])
+            assert len(set(ops_on(state, index))) == 5
+            assert state["strats"][index] in siege_pools[f"{side}_strats"] + siege_pools["general_strats"]
+
+def test_everyone_gets_one_reroll_per_round(siege_pools):
+    state = squad_of(4)
+    squads.split(state)
+    squads.roll(state)
+    before = state["picks"]["1"]["op"]
+    squads.reroll(state, "1")
+    assert state["picks"]["1"]["op"] != before
+    with pytest.raises(squads.ActionError):
+        squads.reroll(state, "1")
+    squads.roll(state)
+    squads.reroll(state, "1")
+
+def test_siege_refuses_teams_it_cannot_play_with(siege_pools):
+    for state in (squad_of(6), squad_of(0)):
+        with pytest.raises(squads.ActionError):
+            squads.roll(state, "attack")
+    for players, count in ((12, 2), (6, 3)):
+        state = squad_of(players, team_count=count)
+        squads.split(state)
+        with pytest.raises(squads.ActionError):
+            squads.roll(state)
+
+def test_only_your_own_team_can_see_its_strat(siege_pools):
+    state = squad_of(4)
+    squads.split(state)
+    squads.roll(state)
+    state["strats"] = ["PLAN A", "PLAN B"]
+    assert "PLAN" not in str(squads.build_embed(state).to_dict())
+    for index, team in enumerate(state["teams"]):
+        for key in team:
+            seen = squads.secret_strats(state, int(key))
+            assert ("PLAN A" in seen, "PLAN B" in seen) == (index == 0, index == 1)
+    with pytest.raises(squads.ActionError):
+        squads.secret_strats(state, 1234)
+
+def test_the_host_can_pass_on_the_strat_of_a_team_that_was_typed_in(siege_pools):
+    state = squads.new_squad(USER, {squads.guest_key(name): name for name in "abcd"})
+    squads.split(state)
+    squads.roll(state)
+    seen = squads.secret_strats(state, USER)
+    assert all(strat in seen for strat in state["strats"])
+
+def test_one_squad_sees_its_strat_and_plays_the_side_the_host_picked(siege_pools):
+    state = squad_of(5)
+    squads.roll(state, "defense")
+    assert state["strats"][0] in squads.build_embed(state).description
+    assert {pick["op"] for pick in state["picks"].values()} <= set(siege_pools["defense_ops"])
+
+@pytest.mark.parametrize("players, options", [(10, {}), (100, {"team_count": 25}), (100, {}), (1, {})])
+def test_squads_always_fit_in_a_discord_message(siege_pools, players, options):
+    state = squad_of(players, **options)
+    state["players"] = {key: "_" * 32 for key in state["players"]}
+    stages = [lambda: None]
+    if players > 1:
+        stages.append(lambda: squads.split(state))
+    if players == 10:
+        stages.append(lambda: squads.roll(state))
+    for stage in stages:
+        stage()
+        embed = squads.build_embed(state)
+        assert len(embed) <= 6000 and len(embed.description) <= 4096 and len(embed.fields) <= 25
+        assert all(0 < len(field.value) <= 1024 for field in embed.fields)
+
+def test_every_operator_in_the_roulette_has_real_weapons(siege_pools):
+    for side in ("attack", "defense"):
+        for operator in siege_pools[f"{side}_ops"]:
+            assert siegeroulette.OPERATOR_LOADOUTS[operator]["side"] == side
+
+# Clicking through it like on Discord
+
+class Screen:
+    """A squad's message, as people would see and click it."""
+    def __init__(self, bot):
+        self.bot = bot
+        self.embed = self.view = None
+
+    def show(self, *args, embed=None, view=None, ephemeral=False, **kwargs):
+        if embed is not None and not ephemeral:
+            self.embed, self.view = embed, view
+        return MagicMock(id=555)
+
+    def person(self, user_id, name="Sam"):
+        interaction = make_interaction(self.bot, user_id)
+        interaction.user.display_name = name
+        interaction.guild.owner_id = 0
+        # Where the bot isn't a member, posting in the channel is refused
+        interaction.channel.send = AsyncMock(side_effect=discord_error(discord.Forbidden, 403, "Missing Access"))
+        interaction.response.is_done = MagicMock(return_value=True)
+        interaction.followup.send.side_effect = self.show
+        interaction.edit_original_response = AsyncMock(side_effect=self.show)
+        interaction.delete_original_response = AsyncMock()
+        return interaction
+
+    def buttons(self) -> dict:
+        return {item.item.label: item for item in self.view.children} if self.view else {}
+
+    async def click(self, label, user_id=USER, name="Sam", button=None):
+        interaction = self.person(user_id, name)
+        await (button or self.buttons()[label]).callback(interaction)
+        interaction.channel.send.assert_not_called()
+        return interaction
+
+    def text(self) -> str:
+        return json.dumps(self.embed.to_dict(), ensure_ascii=False)
+
+def told(interaction) -> str:
+    """What only the person who clicked was told."""
+    return " ".join(call.args[0] for call in interaction.followup.send.call_args_list if call.kwargs.get("ephemeral"))
+
+async def open_screen(bot, *options, name="Devy"):
+    screen = Screen(bot)
+    interaction = screen.person(USER, name)
+    cog, callback = command(bot, "teams")
+    await callback(cog, interaction, *options)
+    return screen
+
+def test_a_whole_siege_night_where_the_bot_is_not_a_member(tmp_path):
+    async def night():
+        with open(siegeroulette.SIEGE_FILE, encoding="utf-8") as f:
+            (tmp_path / "siege_data.json").write_text(f.read(), encoding="utf-8")
+        async with running_bot(tmp_path) as bot:
+            screen = await open_screen(bot)
+            assert "Devy" in screen.text()
+            await asyncio.gather(*(screen.click("Join", user_id, f"Friend {user_id}") for user_id in range(10, 15)))
+            assert all(f"Friend {user_id}" in screen.text() for user_id in range(10, 15))
+
+            # Only the person who started it has the controls
+            for label in ("Split", "Roll Attack", "Type Names", "Move Down", "End"):
+                assert "Only <@3>" in told(await screen.click(label, 10))
+            assert not screen.embed.fields
+
+            await screen.click("Split")
+            assert [field.name for field in screen.embed.fields] == ["Team 1 (3)", "Team 2 (3)"]
+            first_round = screen.buttons()["Roll Siege"]
+            await screen.click("Roll Siege")
+            await screen.click(None, button=first_round)  # A double-click doesn't skip a round
+            assert "Round 1" in screen.embed.title
+            assert "Team" in told(await screen.click("My Strat", 10))
+            assert told(await screen.click("Reroll", 10)) == ""
+            assert "already used" in told(await screen.click("Reroll", 10))
+            await screen.click("Next Round")
+            assert "Round 2" in screen.embed.title and "Team 1: Defense" in screen.embed.fields[0].name
+            await screen.click("Leave", 11)
+            assert "Friend 11" not in screen.text()
+
+            moved = await screen.click("Move Down")
+            moved.delete_original_response.assert_awaited_once()
+            assert "Round 2" in screen.embed.title
+            await screen.click("One Squad")
+            await screen.click("Roll Defense")
+            assert "Defense" in screen.embed.fields[0].name and "📋" in screen.embed.description
+            await screen.click("End")
+            assert screen.view is None and "ended" in screen.embed.description
+    asyncio.run(night())
+
+def test_typed_names_split_right_away_and_can_be_changed(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            screen = await open_screen(bot, "Ann, Bob, Cat, Ann")
+            assert sorted(len(field.value.split("\n")) for field in screen.embed.fields) == [1, 2]
+            form = await screen.click("Type Names")
+            modal = form.response.send_modal.call_args.args[0]
+            assert modal.names.default.count(",") == 2
+            modal.names._value = "Ann, Cat, Dan"
+            await modal.on_submit(screen.person(USER))
+            assert "Dan" in screen.text() and "Bob" not in screen.text()
+    asyncio.run(play())
+
+def test_a_squad_keeps_working_after_a_restart_and_closes_when_forgotten(tmp_path, monkeypatch):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            before = await open_screen(bot)
+        async with running_bot(tmp_path) as bot:
+            screen = Screen(bot)
+            join = before.buttons()["Join"].item
+            [(pattern, kind)] = [(p, k) for p, k in bot._connection._view_store._dynamic_items.items() if "squad" in p.pattern]
+            button = await kind.from_custom_id(None, join, pattern.fullmatch(join.custom_id))
+            await screen.click(None, 10, "Friend", button=button)
+            assert "Friend" in screen.text() and "Devy" in screen.text()
+            later = time.time() + 12 * 3600 + 5
+            monkeypatch.setattr(time, "time", lambda: later)
+            await screen.click("Join", 11, "Later")
+            assert screen.view is None and "closed" in screen.embed.description
+    asyncio.run(play())
+
+def test_the_siege_dashboard_opens_a_squad_and_shares_rolls_where_the_bot_is_not_a_member(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            module = bot.extensions["cogs.siegeroulette"]
+            screen = Screen(bot)
+            dashboard = module.SiegeRouletteView(bot)
+            await dashboard.btn_squad_roll.callback(screen.person(USER, "Devy"))
+            assert "Devy" in screen.text() and "Join" in screen.buttons()
+            module.last_results[USER] = discord.Embed(title="My roll")
+            sharing = screen.person(USER)
+            await dashboard.btn_post_squad.callback(sharing)
+            assert screen.embed.title == "My roll" and "Posted" in told(sharing)
+    asyncio.run(play())

@@ -3,10 +3,7 @@ import re
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import split_names, truncate
-
-MAX_TEAMS = 25
-MAX_PLAYERS = 200
+from cogs.utils import truncate
 
 DICE = re.compile(r"([0-9]{0,9})d([0-9]{1,9})((?:[+-][0-9]{1,9})*)")  # d20, 2d6, 1d20+5-2
 
@@ -193,63 +190,6 @@ class UtilityCog(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def coin(self, interaction: discord.Interaction):
         embed = discord.Embed(title="🪙 Coin Flip", description=f"**{random.choice(['Heads', 'Tails'])}**", color=discord.Color.gold())
-        await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(name="teams", description="Splits players into random, even teams.")
-    @app_commands.describe(
-        players="Player names, separated by commas",
-        team_count="How many teams to make (2 if left empty)",
-        team_size="Most players per team. Used instead of team_count",
-        use_voice="Add everyone in your current voice channel"
-    )
-    @app_commands.allowed_installs(guilds=True, users=True)
-    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def teams(
-        self,
-        interaction: discord.Interaction,
-        players: str = None,
-        team_count: app_commands.Range[int, 2, MAX_TEAMS] = 2,
-        team_size: app_commands.Range[int, 1, 100] = None,
-        use_voice: bool = False
-    ):
-        roster = []
-        if use_voice:
-            member = interaction.guild.get_member(interaction.user.id) if interaction.guild else None
-            if not member or not member.voice or not member.voice.channel:
-                await interaction.response.send_message("❌ Join a voice channel in this server first, then try again.", ephemeral=True)
-                return
-            roster = [m.display_name for m in member.voice.channel.members if not m.bot]
-        # Skip names typed twice, but keep two people in voice who share a name
-        roster += [name for name in dict.fromkeys(split_names(players or "")) if name not in roster]
-
-        problem = None
-        if len(roster) < 2:
-            problem = "❌ I need at least 2 players. Type their names or use the voice option."
-        elif len(roster) > MAX_PLAYERS:
-            problem = f"❌ That's too many. The limit is {MAX_PLAYERS} players."
-        elif team_size:
-            team_count = -(-len(roster) // team_size)
-            if team_count < 2:
-                problem = f"❌ {len(roster)} players all fit in one team of {team_size}. Choose a smaller team size."
-            elif team_count > MAX_TEAMS:
-                problem = f"❌ That would make {team_count} teams. The limit is {MAX_TEAMS}."
-        if problem:
-            await interaction.response.send_message(problem, ephemeral=True)
-            return
-
-        random.shuffle(roster)
-        team_count = min(team_count, len(roster))
-        embed = discord.Embed(title="⚔️ Teams", description=f"{len(roster)} players in {team_count} teams", color=discord.Color.gold())
-        # Shorten long names only as much as needed to fit Discord's limits
-        for name_length in (40, 25, 15, 10):
-            teams = [
-                "\n".join(f"• {discord.utils.escape_markdown(truncate(name, name_length))}" for name in roster[i::team_count])
-                for i in range(team_count)
-            ]
-            if max(map(len, teams)) <= 1024 and sum(map(len, teams)) <= 5000:
-                break
-        for i, team in enumerate(teams):
-            embed.add_field(name=f"Team {i + 1} ({len(roster[i::team_count])})", value=truncate(team, 1024))
         await interaction.response.send_message(embed=embed)
 
 async def setup(bot):

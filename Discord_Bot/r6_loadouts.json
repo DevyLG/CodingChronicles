@@ -1158,5 +1158,68 @@
       "Impact Grenade",
       "Proximity Alarm"
     ]
+  },
+  "Rauora": {
+    "side": "attack",
+    "primaries": [
+      "417",
+      "M249",
+      "XK23"
+    ],
+    "secondaries": [
+      "Reaper MK2",
+      "GSH-18"
+    ],
+    "gadgets": [
+      "Smoke Grenade",
+      "Breach Charge"
+    ]
+  },
+  "Solid Snake": {
+    "side": "attack",
+    "primaries": [
+      "F2",
+      "PMR90A2"
+    ],
+    "secondaries": [
+      "TACIT .45"
+    ],
+    "gadgets": [
+      "Frag Grenade",
+      "Stun Grenade",
+      "Impact EMP Grenade",
+      "Smoke Grenade",
+      "Breach Charge"
+    ]
+  },
+  "Denari": {
+    "side": "defense",
+    "primaries": [
+      "Scorpion EVO 3 A1",
+      "FMG-9"
+    ],
+    "secondaries": [
+      "Glaive-12",
+      "P226 MK 25"
+    ],
+    "gadgets": [
+      "Observation Blocker",
+      "Deployable Shield"
+    ]
+  },
+  "Noor": {
+    "side": "defense",
+    "primaries": [
+      "Commando 9",
+      "ALDA 5.56"
+    ],
+    "secondaries": [
+      "1911 TACOPS",
+      "Bailiff 410"
+    ],
+    "gadgets": [
+      "Deployable Shield",
+      "Barbed Wire"
+    ]
   }
 }

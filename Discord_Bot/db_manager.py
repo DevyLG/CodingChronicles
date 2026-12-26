@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 CREATE TABLE IF NOT EXISTS tournaments (
     tournament_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, host_id INTEGER, state_json TEXT, updated_at INTEGER
 );
+-- state_json is described in cogs/squads.py
+CREATE TABLE IF NOT EXISTS squads (squad_id INTEGER PRIMARY KEY AUTOINCREMENT, state_json TEXT, updated_at INTEGER);
 
 CREATE TABLE IF NOT EXISTS ticket_staff_roles (guild_id INTEGER, role_id INTEGER, PRIMARY KEY (guild_id, role_id));
 CREATE TABLE IF NOT EXISTS active_tickets (
@@ -678,3 +680,21 @@ class DatabaseManager:
 
     async def async_prune_tournaments(self, older_than: int):
         await self._write("DELETE FROM tournaments WHERE updated_at < ?", (older_than,))
+
+    # --- Squads ---
+
+    async def async_create_squad(self, state_json: str, now: int) -> int:
+        return (await self._write("INSERT INTO squads (state_json, updated_at) VALUES (?, ?)", (state_json, now))).lastrowid
+
+    async def async_get_squad(self, squad_id: int):
+        """Returns (state_json, updated_at) or None."""
+        return await self._fetch_one("SELECT state_json, updated_at FROM squads WHERE squad_id = ?", (squad_id,))
+
+    async def async_save_squad(self, squad_id: int, state_json: str, now: int):
+        await self._write("UPDATE squads SET state_json = ?, updated_at = ? WHERE squad_id = ?", (state_json, now, squad_id))
+
+    async def async_delete_squad(self, squad_id: int):
+        await self._write("DELETE FROM squads WHERE squad_id = ?", (squad_id,))
+
+    async def async_prune_squads(self, older_than: int):
+        await self._write("DELETE FROM squads WHERE updated_at < ?", (older_than,))
