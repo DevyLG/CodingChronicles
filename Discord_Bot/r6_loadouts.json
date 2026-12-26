@@ -9,8 +9,8 @@
       "P9"
     ],
     "gadgets": [
-      "Breach Charge",
-      "Claymore"
+      "Claymore",
+      "Stun Grenade"
     ]
   },
   "Alibi": {
@@ -94,7 +94,8 @@
       "M870"
     ],
     "secondaries": [
-      "P12"
+      "P12",
+      "Keratos .357"
     ],
     "gadgets": [
       "Barbed Wire",
@@ -107,12 +108,9 @@
       "MK17 CQB",
       "SR-25"
     ],
-    "secondaries": [
-      "D-50"
-    ],
+    "secondaries": [],
     "gadgets": [
       "Claymore",
-      "Stun Grenade",
       "Frag Grenade"
     ]
   },
@@ -151,19 +149,19 @@
       "CAMRS"
     ],
     "secondaries": [
-      "MK1 9mm",
-      "GONNE-6"
+      "MK1 9mm"
     ],
     "gadgets": [
       "Stun Grenade",
-      "Hard Breach Charge"
+      "Claymore"
     ]
   },
   "Capit\u00e3o": {
     "side": "attack",
     "primaries": [
       "PARA-308",
-      "M249"
+      "M249",
+      "PMR90A2"
     ],
     "secondaries": [
       "PRB92",
@@ -218,8 +216,7 @@
     ],
     "gadgets": [
       "Barbed Wire",
-      "Impact Grenade",
-      "Deployable Shield"
+      "Impact Grenade"
     ]
   },
   "Deimos": {
@@ -233,8 +230,7 @@
     ],
     "gadgets": [
       "Frag Grenade",
-      "Hard Breach Charge",
-      "Smoke Grenade"
+      "Hard Breach Charge"
     ]
   },
   "Doc": {
@@ -258,7 +254,8 @@
     "side": "attack",
     "primaries": [
       "Mk 14 EBR",
-      "BOSG.12.2"
+      "BOSG.12.2",
+      "XK23"
     ],
     "secondaries": [
       "SMG-12",
@@ -267,8 +264,7 @@
     ],
     "gadgets": [
       "Smoke Grenade",
-      "Stun Grenade",
-      "Impact EMP Grenade"
+      "Breach Charge"
     ]
   },
   "Echo": {
@@ -298,7 +294,7 @@
     "gadgets": [
       "Barbed Wire",
       "Deployable Shield",
-      "Observation Blocker"
+      "Impact Grenade"
     ]
   },
   "Fenrir": {
@@ -308,12 +304,11 @@
       "SASG-12"
     ],
     "secondaries": [
-      "Bailiff 410",
       "5.7 USG"
     ],
     "gadgets": [
       "Bulletproof Camera",
-      "Barbed Wire"
+      "Observation Blocker"
     ]
   },
   "Finka": {
@@ -337,7 +332,8 @@
     "side": "attack",
     "primaries": [
       "AR33",
-      "SR-25"
+      "SR-25",
+      "T-95 LSW"
     ],
     "secondaries": [
       "GSH-18"
@@ -375,7 +371,6 @@
     ],
     "gadgets": [
       "Breach Charge",
-      "Hard Breach Charge",
       "Smoke Grenade"
     ]
   },
@@ -446,7 +441,8 @@
     "side": "attack",
     "primaries": [
       "Type-89",
-      "Supernova"
+      "Supernova",
+      "PMR90A2"
     ],
     "secondaries": [
       "P229",
@@ -454,7 +450,8 @@
     ],
     "gadgets": [
       "Stun Grenade",
-      "Breach Charge"
+      "Breach Charge",
+      "Claymore"
     ]
   },
   "Iana": {
@@ -501,17 +498,20 @@
     ],
     "gadgets": [
       "Claymore",
-      "Smoke Grenade"
+      "Smoke Grenade",
+      "Frag Grenade"
     ]
   },
   "J\u00e4ger": {
     "side": "defense",
     "primaries": [
       "M870",
-      "416-C CARBINE"
+      "416-C CARBINE",
+      "MBZ-19"
     ],
     "secondaries": [
-      "P12"
+      "P12",
+      "P-10C"
     ],
     "gadgets": [
       "Bulletproof Camera",
@@ -546,7 +546,8 @@
     ],
     "gadgets": [
       "Claymore",
-      "Breach Charge"
+      "Breach Charge",
+      "Smoke Grenade"
     ]
   },
   "Kapkan": {
@@ -561,7 +562,7 @@
     ],
     "gadgets": [
       "Bulletproof Camera",
-      "Nitro Cell"
+      "Barbed Wire"
     ]
   },
   "Lesion": {
@@ -571,8 +572,7 @@
       "T-5 SMG"
     ],
     "secondaries": [
-      "Q-929",
-      "Super Shorty"
+      "Q-929"
     ],
     "gadgets": [
       "Observation Blocker",
@@ -619,12 +619,14 @@
       "M4"
     ],
     "secondaries": [
-      "1911 TACOPS"
+      "1911 TACOPS",
+      "C75 Auto",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Stun Grenade",
       "Claymore",
-      "Smoke Grenade"
+      "Frag Grenade"
     ]
   },
   "Melusi": {
@@ -634,7 +636,8 @@
       "Super 90"
     ],
     "secondaries": [
-      "RG15"
+      "RG15",
+      "ITA12S"
     ],
     "gadgets": [
       "Bulletproof Camera",
@@ -678,11 +681,13 @@
       "P10 RONI"
     ],
     "secondaries": [
-      "SDP 9mm"
+      "SDP 9mm",
+      "Super Shorty"
     ],
     "gadgets": [
       "Barbed Wire",
-      "Nitro Cell"
+      "Nitro Cell",
+      "Impact Grenade"
     ]
   },
   "Mute": {
@@ -704,7 +709,8 @@
     "side": "attack",
     "primaries": [
       "FMG-9",
-      "SIX12 SD"
+      "SIX12 SD",
+      "PMR90A2"
     ],
     "secondaries": [
       "5.7 USG",
@@ -739,7 +745,8 @@
     ],
     "secondaries": [
       "Bailiff 410",
-      "USP40"
+      "USP40",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Barbed Wire",
@@ -769,7 +776,8 @@
     ],
     "secondaries": [
       "M45 MEUSOC",
-      "5.7 USG"
+      "5.7 USG",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Nitro Cell",
@@ -784,8 +792,7 @@
       "LMG-E"
     ],
     "secondaries": [
-      "MK1 9mm",
-      "ITA12S"
+      "MK1 9mm"
     ],
     "gadgets": [
       "Stun Grenade",
@@ -827,19 +834,21 @@
     ],
     "secondaries": [
       "LFP586",
-      "P9"
+      "P9",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Proximity Alarm",
       "Impact Grenade",
-      "Observation Blocker"
+      "Nitro Cell"
     ]
   },
   "Sens": {
     "side": "attack",
     "primaries": [
       "POF-9",
-      "417"
+      "417",
+      "XK23"
     ],
     "secondaries": [
       "SDP 9mm"
@@ -857,7 +866,8 @@
       "M590A1"
     ],
     "secondaries": [
-      "P226 MK 25"
+      "P226 MK 25",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Frag Grenade",
@@ -877,7 +887,8 @@
     ],
     "gadgets": [
       "Barbed Wire",
-      "Proximity Alarm"
+      "Proximity Alarm",
+      "Deployable Shield"
     ]
   },
   "Solis": {
@@ -891,7 +902,7 @@
     ],
     "gadgets": [
       "Impact Grenade",
-      "Bulletproof Camera"
+      "Proximity Alarm"
     ]
   },
   "Tachanka": {
@@ -916,7 +927,8 @@
     "primaries": [
       "AR33",
       "L85A2",
-      "M590A1"
+      "M590A1",
+      "PMR90A2"
     ],
     "secondaries": [
       "P226 MK 25"
@@ -934,7 +946,8 @@
     ],
     "secondaries": [
       "M45 MEUSOC",
-      "5.7 USG"
+      "5.7 USG",
+      "ITA12S"
     ],
     "gadgets": [
       "Smoke Grenade",
@@ -953,18 +966,20 @@
     ],
     "gadgets": [
       "Deployable Shield",
-      "Barbed Wire"
+      "Observation Blocker"
     ]
   },
   "Thunderbird": {
     "side": "defense",
     "primaries": [
       "SPEAR .308",
-      "SPAS-15"
+      "SPAS-15",
+      "MBZ-19"
     ],
     "secondaries": [
       "Bearing 9",
-      "Q-929"
+      "Q-929",
+      "ITA12S"
     ],
     "gadgets": [
       "Barbed Wire",
@@ -1009,7 +1024,8 @@
       "SPAS-12"
     ],
     "secondaries": [
-      "D-50"
+      "D-50",
+      "Glaive-12"
     ],
     "gadgets": [
       "Impact Grenade",
@@ -1039,18 +1055,21 @@
     ],
     "secondaries": [
       "Keratos .357",
-      "P12"
+      "P12",
+      "Super Shorty"
     ],
     "gadgets": [
-      "Impact Grenade",
-      "Proximity Alarm"
+      "Proximity Alarm",
+      "Deployable Shield",
+      "Nitro Cell"
     ]
   },
   "Warden": {
     "side": "defense",
     "primaries": [
       "M590A1",
-      "MPX"
+      "MPX",
+      "MBZ-19"
     ],
     "secondaries": [
       "P-10C",
@@ -1069,7 +1088,8 @@
       "SIX12"
     ],
     "secondaries": [
-      "Q-929"
+      "Q-929",
+      "Reaper MK2"
     ],
     "gadgets": [
       "Hard Breach Charge",
@@ -1101,8 +1121,8 @@
       "RG15"
     ],
     "gadgets": [
-      "Breach Charge",
-      "Claymore"
+      "Claymore",
+      "Hard Breach Charge"
     ]
   },
   "Striker": {
@@ -1122,7 +1142,8 @@
       "Frag Grenade",
       "Stun Grenade",
       "Smoke Grenade",
-      "Claymore"
+      "Claymore",
+      "Breach Charge"
     ]
   },
   "Sentry": {

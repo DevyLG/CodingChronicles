@@ -106,11 +106,13 @@ def pick_loadout(op_name: str, side: str) -> tuple[str, str, str, str]:
     if loadout is None:
         # Added with /siegeroulette add_op, so its real weapons aren't known
         loadout = {"primaries": ["Assault Rifle", "Shotgun", "Marksman Rifle", "SMG"], "secondaries": ["Handgun", "Machine Pistol"]}
+    sidearms = loadout.get("secondaries", ["Standard Secondary"])
+    challenges = CHALLENGES if sidearms else [c for c in CHALLENGES if "Secondary" not in c]
     return (
         rng.choice(loadout.get("primaries") or ["Standard Primary"]),
-        rng.choice(loadout.get("secondaries") or ["Standard Secondary"]),
+        rng.choice(sidearms or ["No secondary"]),  # Like Blackbeard, whose shield takes that slot
         rng.choice(loadout.get("gadgets") or default_gadgets),
-        rng.choice(CHALLENGES)
+        rng.choice(challenges)
     )
 
 def generate_loadout(op_name: str, side: str) -> str:

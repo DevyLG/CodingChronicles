@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import random
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -920,6 +921,17 @@ def test_every_operator_in_the_roulette_has_real_weapons(siege_pools):
     for side in ("attack", "defense"):
         for operator in siege_pools[f"{side}_ops"]:
             assert siegeroulette.OPERATOR_LOADOUTS[operator]["side"] == side
+
+def test_an_operator_without_a_sidearm_is_never_given_one_or_told_to_use_it():
+    assert siegeroulette.OPERATOR_LOADOUTS["Blackbeard"]["secondaries"] == []
+    for _ in range(300):
+        _, sidearm, _, challenge = siegeroulette.pick_loadout("Blackbeard", "attack")
+        assert sidearm == "No secondary" and "Secondary" not in challenge
+
+def test_every_strat_has_a_name_and_none_is_listed_twice(siege_pools):
+    strats = [strat for side in ("attack", "defense", "general") for strat in siege_pools[f"{side}_strats"]]
+    names = [re.fullmatch(r"\*\*(.+?):\*\* .+", strat)[1].casefold() for strat in strats]
+    assert len(set(names)) == len(names)
 
 # Clicking through it like on Discord
 
