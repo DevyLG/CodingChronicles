@@ -933,6 +933,14 @@ def test_every_strat_has_a_name_and_none_is_listed_twice(siege_pools):
     names = [re.fullmatch(r"\*\*(.+?):\*\* .+", strat)[1].casefold() for strat in strats]
     assert len(set(names)) == len(names)
 
+def test_strats_never_tell_you_which_operator_to_play(siege_pools):
+    """Players choose or roll their own, so every strat has to work with anyone."""
+    operators = "|".join(map(re.escape, siege_pools["attack_ops"] + siege_pools["defense_ops"]))
+    for side in ("attack", "defense", "general"):
+        for strat in siege_pools[f"{side}_strats"]:
+            rules = strat.split(":**", 1)[1]
+            assert not re.search(rf"\b({operators})\b", rules), strat
+
 # Clicking through it like on Discord
 
 class Screen:
