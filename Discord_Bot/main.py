@@ -154,8 +154,8 @@ class MyBot(commands.Bot):
             self.add_view(TempVoiceControlView())
 
         async def tournaments():
-            from cogs.tournament import TournamentButton, TournamentSelect
-            self.add_dynamic_items(TournamentButton, TournamentSelect)
+            from cogs.tournament import TournamentButton, TournamentSelect, TournamentSetup
+            self.add_dynamic_items(TournamentButton, TournamentSelect, TournamentSetup)
 
         for register in (giveaways, role_menus, polls, tickets, siege_roulette, temp_voice, tournaments):
             try:

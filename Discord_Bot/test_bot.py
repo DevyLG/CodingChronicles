@@ -316,25 +316,164 @@ def test_invites_edited_into_a_message_are_deleted(before, after, deleted):
 
 # --- Tournaments ---
 
-def test_people_who_sign_up_with_the_same_name_can_be_told_apart():
-    state = {
-        "title": "Cup", "team_size": 1, "shuffle": False, "signups": {}, "players": [], "teams": None,
-        "results": [], "selected": None, "cancelled": False
-    }
+def cup(count, choice="mix3", team_size=5, started=True) -> dict:
+    state = tournament.new_tournament("Cup", {str(i): f"Player {i}" for i in range(1, count + 1)}, team_size, choice)
+    if started:
+        act(state, "start")
+    return state
+
+def act(state, action, arg="", user_id=1, name="Sam"):
+    tournament.apply_action(state, action, arg, Obj(id=user_id, display_name=name))
+
+def win(state, side):
+    act(state, "win", f"{len(state['history'])}-{side}")
+
+def lineup(state) -> set:
+    return {frozenset(team) for team in state["match"]["teams"]}
+
+@pytest.mark.parametrize("choice", tournament.FORMATS)
+def test_people_who_sign_up_with_the_same_name_can_be_told_apart(choice):
+    state = cup(0, choice, team_size=1, started=False)
     for user_id, name in ((1, "Alex"), (2, "Alex"), (3, "Sam"), (4, "x" * 32), (5, "x" * 32)):
-        tournament.apply_action(state, "join", "", Obj(id=user_id, display_name=name))
-    tournament.apply_action(state, "start", "", Obj(id=1))
-    names = [team[0] for team in state["teams"]]
+        act(state, "join", user_id=user_id, name=name)
+    names = list(tournament.shown_names(state).values())
     assert names[:3] == ["Alex", "Alex (2)", "Sam"]
     assert len(set(names)) == 5 and max(map(len, names)) <= tournament.NAME_LENGTH
 
+@pytest.mark.parametrize("final_wins", (1, 2))
 @pytest.mark.parametrize("teams", range(2, tournament.MAX_TEAMS + 1))
-def test_every_bracket_size_ends_with_one_champion(teams):
+def test_every_bracket_size_ends_with_one_champion(teams, final_wins):
     results = []
-    while (bracket := tournament.Bracket(teams, results)).champion is None:
+    while (bracket := tournament.Bracket(teams, results, final_wins)).champion is None:
         r, m = random.choice(bracket.ready_matches())
         results.append([r, m, random.randint(0, 1)])
-    assert len(results) == teams - 1
+    assert teams - 2 + final_wins <= len(results) <= teams - 2 + 2 * final_wins - 1
+
+@pytest.mark.parametrize("choice", ("mix3", "mix5"))
+@pytest.mark.parametrize("players, team_size", ((2, 5), (3, 5), (5, 5), (6, 5), (7, 1), (10, 5), (13, 5), (13, 2)))
+def test_mixup_always_ends_with_one_winner_and_fair_teams(players, team_size, choice):
+    for _ in range(10):
+        state = cup(players, choice, team_size)
+        while not state["champion"]:
+            blue, orange = state["match"]["teams"]
+            assert abs(len(blue) - len(orange)) <= 1 and max(len(blue), len(orange)) <= team_size
+            assert sorted(blue + orange + state["match"]["bench"], key=int) == list(state["signups"])
+            tied = set(tournament.leaders(state))
+            if tied:
+                assert tied & set(blue) and tied & set(orange)
+            win(state, random.randint(0, 1))
+            assert len(state["history"]) < 200
+        points = tournament.scores(state)
+        assert points.most_common(1)[0][0] == state["champion"] and points[state["champion"]] >= state["target"]
+        assert list(points.values()).count(points[state["champion"]]) == 1
+
+def test_mixup_changes_teammates_and_takes_turns_sitting_out():
+    state = cup(4)
+    seen = [lineup(state)]
+    for _ in range(2):
+        win(state, 0)
+        seen.append(lineup(state)) if state["match"] else None
+    assert all(a != b for i, a in enumerate(seen) for b in seen[i + 1:])  # 4 players have 3 ways to pair up
+
+    state = cup(6, "mix5", team_size=2)
+    sat_out = []
+    for _ in range(3):
+        sat_out += state["match"]["bench"]
+        win(state, 0)
+    assert sorted(sat_out) == list("123456")
+
+@pytest.mark.parametrize("players", (3, 4, 5, 6))
+def test_reshuffling_a_match_gives_other_teams(players):
+    state = cup(players)
+    for _ in range(20):
+        before = lineup(state)
+        act(state, "reshuffle")
+        assert lineup(state) != before
+
+def test_a_double_click_cannot_decide_the_next_match():
+    state = cup(6)
+    act(state, "win", "0-1")
+    act(state, "win", "0-1")
+    assert len(state["history"]) == 1
+
+    state = cup(4, "knockout")
+    act(state, "win", "0-0-1-0")
+    act(state, "win", "0-0-1-0")
+    assert len(state["results"]) == 1 and tournament.bracket_of(state).champion is None
+    act(state, "win", "0-0-1-1")
+    assert tournament.bracket_of(state).champion == 1
+
+def test_undo_brings_back_the_match_even_after_someone_won():
+    state = cup(2)
+    for _ in range(3):
+        side = next(i for i, team in enumerate(state["match"]["teams"]) if "1" in team)
+        win(state, side)
+    assert state["champion"] == "1" and state["match"] is None
+    act(state, "undo")
+    assert state["champion"] is None and lineup(state) == {frozenset("1"), frozenset("2")} and len(state["history"]) == 2
+
+def test_people_can_come_and_go_during_a_mixup():
+    state = cup(5)
+    act(state, "join", user_id=9, name="Late")
+    assert [len(team) for team in state["match"]["teams"]] == [3, 3]
+    for user_id in (1, 2, 3, 4):
+        act(state, "leave", user_id=user_id)
+        assert all(state["match"]["teams"])
+    act(state, "leave", user_id=5)
+    assert state["match"] is None and state["champion"] is None  # One player left, so it waits
+    tournament.build_embed(state, 1)
+    act(state, "join", user_id=5)
+    assert state["match"]
+
+def test_when_a_tied_leader_leaves_the_other_one_wins():
+    state = cup(4)
+    state["history"] = [{"teams": [["1", "2"], ["3", "4"]], "bench": [], "winner": 0}] * 3
+    tournament.settle(state)
+    assert "Tiebreaker" in tournament.build_embed(state, 1).description
+    act(state, "leave", user_id=2)
+    assert state["champion"] == "1" and state["match"] is None
+
+@pytest.mark.parametrize("choice", tournament.FORMATS)
+@pytest.mark.parametrize("players, team_size", ((1, 5), (2, 1), (32, 1), (100, 5), (100, 10)))
+def test_tournaments_always_fit_in_a_discord_message(players, team_size, choice):
+    state = tournament.new_tournament("T" * 100, {str(i): "*" * 32 for i in range(players)}, team_size, choice)
+    for step in range(200):
+        embed = tournament.build_embed(state, 10 ** 19)
+        assert len(embed) <= 6000 and len(embed.title) <= 256 and len(embed.description) <= 4096
+        assert all(0 < len(field.value) <= 1024 for field in embed.fields)
+        rows = [item.item.row for item in tournament.build_view(10 ** 6, state).children]
+        assert max(map(rows.count, rows)) <= 5
+        if not tournament.has_started(state):
+            if players < 2:
+                return
+            act(state, "start")
+        elif tournament.is_mixup(state):
+            if state["champion"]:
+                return
+            win(state, 0)
+        else:
+            bracket = tournament.bracket_of(state)
+            if bracket.champion is not None:
+                return
+            r, m = tournament.current_match(state, bracket)
+            act(state, "win", f"{r}-{m}-0-{len(state['results'])}")
+    raise AssertionError("never finished")
+
+def test_a_tournament_from_the_old_version_can_still_be_finished():
+    old = {
+        "title": "Cup", "team_size": 1, "shuffle": True, "signups": None, "players": ["Ann", "Bob", "Cat"],
+        "teams": [["Ann"], ["Bob"], ["Cat"]], "results": [], "selected": None, "cancelled": False
+    }
+    act(old, "win", "0-1-0")
+    act(old, "win", "1-0-1")  # The final is still a single match
+    assert "Bob wins" in tournament.build_embed(old, 1).description
+    tournament.build_view(1, old)
+
+    signing_up = {**old, "signups": {"1": "Ann"}, "teams": None, "results": [], "team_size": 7}
+    act(signing_up, "join", user_id=2, name="Bob")
+    tournament.build_embed(signing_up, 1), tournament.build_view(1, signing_up)
+    act(signing_up, "start")
+    assert len(signing_up["teams"]) == 2
 
 
 # --- Siege Roulette ---
@@ -967,7 +1106,7 @@ class Screen:
         return interaction
 
     def buttons(self) -> dict:
-        return {item.item.label: item for item in self.view.children} if self.view else {}
+        return {item.item.label: item for item in self.view.children if hasattr(item.item, "label")} if self.view else {}
 
     async def click(self, label, user_id=USER, name="Sam", button=None):
         interaction = self.person(user_id, name)
@@ -1070,4 +1209,101 @@ def test_the_siege_dashboard_opens_a_squad_and_shares_rolls_where_the_bot_is_not
             sharing = screen.person(USER)
             await dashboard.btn_post_squad.callback(sharing)
             assert screen.embed.title == "My roll" and "Posted" in told(sharing)
+    asyncio.run(play())
+
+def menu(screen, setting):
+    return next(item for item in screen.view.children if getattr(item, "setting", None) == setting)
+
+async def choose(screen, setting, value, user_id=USER):
+    interaction = screen.person(user_id)
+    interaction.data = {"values": [value]}
+    await menu(screen, setting).callback(interaction)
+    return interaction
+
+async def open_tournament(bot, *options):
+    screen = Screen(bot)
+    cog, callback = command(bot, "tournament")
+    await callback(cog, screen.person(USER, "Devy"), *options)
+    return screen
+
+def test_a_whole_tournament_where_the_bot_is_not_a_member(tmp_path):
+    async def night():
+        with open(siegeroulette.SIEGE_FILE, encoding="utf-8") as f:
+            (tmp_path / "siege_data.json").write_text(f.read(), encoding="utf-8")
+        async with running_bot(tmp_path) as bot:
+            screen = await open_tournament(bot, "Siege Night")
+            await asyncio.gather(*(screen.click("Join", user_id, f"Friend {user_id}") for user_id in range(10, 15)))
+            assert "Players (6)" in screen.text() and "Devy" in screen.text()
+            assert "Only the tournament host" in told(await screen.click("Start", 10))
+            assert "Only the tournament host" in told(await choose(screen, "format", "knockout", 10))
+            await choose(screen, "format", "mix5")
+            await choose(screen, "format", "mix3")
+            await choose(screen, "size", "3")
+
+            # Someone is on console, and someone else went to bed
+            modal = (await screen.click("Edit Players")).response.send_modal.call_args.args[0]
+            assert len(modal.to_dict()["components"]) == 2
+            modal.names._value = "Console Carl"
+            modal.removed._values = ["14"]
+            await modal.on_submit(screen.person(USER))
+            assert "Console Carl" in screen.text() and "Friend 14" not in screen.text()
+
+            await screen.click("Start")
+            assert "Match 1" in screen.embed.title
+            assert [len(field.value.split("\n")) for field in screen.embed.fields[:2]] == [3, 3]
+
+            squad = await screen.click("Roll Siege")
+            assert "Squad Roll: Round 1" in screen.embed.title  # The fake screen shows the newest message
+            blue = squad.followup.send.call_args.kwargs["embed"].fields[0].value
+            assert blue.count("•") == 6
+
+            row = await bot.db.async_get_tournament(1)
+            module = bot.extensions["cogs.tournament"]
+            state = json.loads(row[1])
+            screen.embed, screen.view = module.build_embed(state, USER), module.build_view(1, state)
+            moved = await screen.click("Move Down")
+            moved.delete_original_response.assert_awaited_once()
+            for _ in range(100):
+                if "Blue Won" not in screen.buttons():
+                    break
+                await screen.click(random.choice(("Blue Won", "Orange Won")))
+            assert "wins!" in screen.embed.description
+            await screen.click("Undo")
+            assert "Blue Won" in screen.buttons()
+            while "Blue Won" in screen.buttons():
+                await screen.click(random.choice(("Blue Won", "Orange Won")))
+            again = await screen.click("Play Again")
+            new = again.followup.send.call_args.kwargs["embed"]
+            assert "Players (6)" in new.fields[0].name
+            assert "Play Again" not in screen.buttons()
+    asyncio.run(night())
+
+def test_a_knockout_can_roll_siege_and_ends_with_a_best_of_3(tmp_path):
+    async def play():
+        with open(siegeroulette.SIEGE_FILE, encoding="utf-8") as f:
+            (tmp_path / "siege_data.json").write_text(f.read(), encoding="utf-8")
+        async with running_bot(tmp_path) as bot:
+            screen = await open_tournament(bot, "Cup", "Ann, Bob, Cat, Dan")
+            await choose(screen, "format", "knockout")
+            await screen.click("Start")
+            view, embed = screen.view, screen.embed
+            await screen.click("Roll Siege")
+            assert "Squad Roll" in screen.embed.title
+            screen.view, screen.embed = view, embed
+            await screen.click("Team 1 Won")
+            assert "(1 won)" in screen.embed.fields[0].name
+            await screen.click("Team 1 Won")
+            assert "Team 1 wins!" in screen.embed.description and "(2-0)" in screen.embed.description
+    asyncio.run(play())
+
+def test_tournament_menus_and_buttons_work_after_a_restart(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            before = await open_tournament(bot)
+        async with running_bot(tmp_path) as bot:
+            await bot.register_persistent_views()
+            for item in before.view.children:
+                known = [(p, k) for p, k in bot._connection._view_store._dynamic_items.items() if p.fullmatch(item.item.custom_id)]
+                assert len(known) == 1
+                await known[0][1].from_custom_id(None, item.item, known[0][0].fullmatch(item.item.custom_id))
     asyncio.run(play())

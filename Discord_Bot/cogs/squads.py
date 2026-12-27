@@ -334,21 +334,22 @@ async def handle_action(interaction: discord.Interaction, squad_id: int, action:
                 await interaction.client.db.async_delete_squad(squad_id)
                 await interaction.edit_original_response(embed=closed_embed("This squad has ended."), view=None)
             elif action == "move":
-                await move_down(interaction, squad_id, state)
+                await repost(interaction, build_embed(state), build_view(squad_id, state))
             else:
                 apply_action(state, action, arg, interaction.user)
                 await save_and_show(interaction, squad_id, state)
         except ActionError as e:
             await interaction.followup.send(str(e), ephemeral=True)
 
-async def move_down(interaction: discord.Interaction, squad_id: int, state: dict):
-    # Post the new one first, so a failure can't leave the squad without a message
-    await interaction.followup.send(embed=build_embed(state), view=build_view(squad_id, state))
+async def repost(interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View):
+    """Moves the message that was clicked to the bottom of the chat."""
+    # Post the new one first, so a failure can't leave people without a message
+    await interaction.followup.send(embed=embed, view=view)
     try:
         await interaction.delete_original_response()
     except discord.HTTPException as e:
-        log.info("Could not delete a squad's old message: %s", e)
-        await interaction.edit_original_response(embed=discord.Embed(description="⬇️ This squad moved down."), view=None)
+        log.info("Could not delete an old message after moving it down: %s", e)
+        await interaction.edit_original_response(embed=discord.Embed(description="⬇️ This moved down."), view=None)
 
 class NamesModal(SafeModal, title="Players who can't press Join"):
     names = discord.ui.TextInput(
@@ -397,13 +398,36 @@ class SquadButton(discord.ui.DynamicItem[discord.ui.Button], template=r"squad:(?
 
 # --- Commands ---
 
+async def gather_players(interaction: discord.Interaction, typed: str | None, use_voice: bool) -> dict[str, str] | None:
+    """The players named in a command, as {key: name}, or None after telling the user what went wrong."""
+    roster = {}
+    if use_voice:
+        if not interaction.guild_id or not interaction.client.get_guild(interaction.guild_id):
+            await respond(interaction, "❌ I can only see voice channels in servers I'm in. Leave that option off and let people press **Join**.")
+            return None
+        member = interaction.guild.get_member(interaction.user.id)
+        if not member or not member.voice or not member.voice.channel:
+            await respond(interaction, "❌ Join a voice channel in this server first, then try again.")
+            return None
+        roster = {str(m.id): clean_name(m.display_name, NAME_LENGTH) or str(m.id) for m in member.voice.channel.members if not m.bot}
+    # Skip names typed twice and people already added from voice
+    in_voice = set(roster.values())
+    for name in (clean_name(name, NAME_LENGTH) for name in split_names(typed or "")):
+        if name not in in_voice:
+            roster[guest_key(name)] = name
+    if len(roster) > MAX_PLAYERS:
+        await respond(interaction, f"❌ That's too many. The limit is {MAX_PLAYERS} players.")
+        return None
+    return roster
+
 class SquadsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
     async def open(self, interaction: discord.Interaction, state: dict):
         """Posts the Join screen."""
-        await interaction.response.defer()
+        if not interaction.response.is_done():
+            await interaction.response.defer()
         now = int(time.time())
         await self.bot.db.async_prune_squads(now - CLOSE_AFTER_SECONDS)
         squad_id = await self.bot.db.async_create_squad(json.dumps(state), now)
@@ -418,6 +442,17 @@ class SquadsCog(commands.Cog):
         user = interaction.user
         name = clean_name(user.display_name, NAME_LENGTH) or str(user.id)
         await self.open(interaction, new_squad(user.id, {str(user.id): name}, team_count, team_size))
+
+    async def open_match(self, interaction: discord.Interaction, players: dict[str, str], teams: list[list[str]]):
+        """Posts a Squad Roll for teams that were already made, like a tournament match."""
+        state = new_squad(interaction.user.id, players)
+        state["teams"] = teams
+        try:
+            roll(state)
+        except ActionError as e:
+            await respond(interaction, str(e))
+            return
+        await self.open(interaction, state)
 
     @app_commands.command(name="teams", description="Splits people into random, even teams for any game. Friends can press Join.")
     @app_commands.describe(
@@ -440,25 +475,9 @@ class SquadsCog(commands.Cog):
             await self.open_for(interaction, team_count, team_size)
             return
 
-        roster = {}
-        if use_voice:
-            if not interaction.guild_id or not self.bot.get_guild(interaction.guild_id):
-                await respond(interaction, "❌ I can only see voice channels in servers I'm in. Leave that option off and let people press **Join**.")
-                return
-            member = interaction.guild.get_member(interaction.user.id)
-            if not member or not member.voice or not member.voice.channel:
-                await respond(interaction, "❌ Join a voice channel in this server first, then try again.")
-                return
-            roster = {str(m.id): clean_name(m.display_name, NAME_LENGTH) or str(m.id) for m in member.voice.channel.members if not m.bot}
-        # Skip names typed twice and people already added from voice
-        in_voice = set(roster.values())
-        for name in (clean_name(name, NAME_LENGTH) for name in split_names(players or "")):
-            if name not in in_voice:
-                roster[guest_key(name)] = name
-        if len(roster) > MAX_PLAYERS:
-            await respond(interaction, f"❌ That's too many. The limit is {MAX_PLAYERS} players.")
+        roster = await gather_players(interaction, players, use_voice)
+        if roster is None:
             return
-
         state = new_squad(interaction.user.id, roster, team_count, team_size)
         try:
             split(state)
