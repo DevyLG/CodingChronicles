@@ -810,6 +810,68 @@ def test_a_voice_mute_is_lifted_the_next_time_they_join_voice(tmp_path):
 
     assert asyncio.run(run()) == (True, False, 2)
 
+def test_a_voice_mute_that_staff_set_by_hand_is_left_alone(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            await use(bot, "mute", member, "10m")
+            await use(bot, "unmute", member)
+            await happens(bot, "on_voice_state_update", member, Obj(channel=None), in_voice(muted=True))
+            return member.edit.called
+
+    assert asyncio.run(run()) is False
+
+def test_an_unmute_that_discord_refuses_is_logged_and_changes_nothing(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            logs = make_channel(60)
+            member = make_member(make_guild(logs))
+            await bot.set_value("mod_log_channels", GUILD, 60)
+            await use(bot, "mute", member, "10m")
+            member.is_timed_out.return_value = True
+            member.timeout.side_effect = discord_error(discord.Forbidden, 403)
+            reply = await use(bot, "unmute", member)
+            return reply, log_text(logs), bot.is_muted(GUILD, USER), await bot.db.async_get_timed_mutes()
+
+    reply, logs, muted, timers = asyncio.run(run())
+    assert "still muted" in reply and "Unmute Failed" in logs
+    assert muted and len(timers) == 1
+
+def test_an_unmute_is_logged_only_once(tmp_path):
+    """Discord reports the removed timeout back to the bot, sometimes before the command is done."""
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            logs = make_channel(60)
+            member = make_member(make_guild(logs))
+            await bot.set_value("mod_log_channels", GUILD, 60)
+            await use(bot, "mute", member)
+            member.is_timed_out.return_value = True
+
+            async def remove_timeout(until, reason):
+                before = MagicMock(display_name="Sam")
+                before.is_timed_out.return_value = True
+                member.is_timed_out.return_value = False
+                await happens(bot, "on_member_update", before, member)
+            member.timeout.side_effect = remove_timeout
+            await use(bot, "unmute", member)
+            return bot.is_muted(GUILD, USER), log_text(logs).count("Unmuted")
+
+    assert asyncio.run(run()) == (False, 1)
+
+def test_voice_mutes_from_before_the_bot_remembered_them_are_still_lifted(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.db._write("CREATE TABLE pending_voice_unmutes (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id))")
+            await bot.db._write("INSERT INTO pending_voice_unmutes VALUES (?, ?)", (GUILD, USER))
+            await bot.add_to("muted_members", GUILD, 4)
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            for muted in (True, True):
+                await happens(bot, "on_voice_state_update", member, Obj(channel=None), in_voice(muted))
+            return bot.voice_muted_members, member.edit.call_args.kwargs["mute"], member.edit.call_count
+
+    assert asyncio.run(run()) == ({GUILD: {4}}, False, 1)
+
 def test_removing_a_timeout_by_hand_ends_the_mute(tmp_path):
     async def run():
         async with running_bot(tmp_path) as bot:

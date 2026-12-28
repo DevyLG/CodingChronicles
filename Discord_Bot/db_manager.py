@@ -23,7 +23,7 @@ GUILD_SETS = {
     "bot_admins": ("bot_admins", "user_id"),
     "muted_members": ("muted_members", "user_id"),
     "voicebanned_members": ("voicebanned_members", "user_id"),
-    "pending_voice_unmutes": ("pending_voice_unmutes", "user_id"),  # Unmuted the next time they join voice
+    "voice_muted_members": ("voice_muted_members", "user_id"),  # By the bot, not by staff. Lifted once they are in voice and not muted
     "blocked_words": ("blocked_words", "word"),
     "filter_exempt_roles": ("filter_exempt_roles", "role_id"),
     "filter_exempt_channels": ("filter_exempt_channels", "channel_id"),
@@ -63,7 +63,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_admins (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS voicebanned_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS muted_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
-CREATE TABLE IF NOT EXISTS pending_voice_unmutes (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
+CREATE TABLE IF NOT EXISTS voice_muted_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS timed_mutes (guild_id INTEGER, user_id INTEGER, unmute_time INTEGER, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS channel_toggles (channel_id INTEGER, mode TEXT, PRIMARY KEY (channel_id, mode));
 CREATE TABLE IF NOT EXISTS global_settings (key TEXT PRIMARY KEY, value TEXT);
@@ -320,6 +320,13 @@ class DatabaseManager:
             if row[0] == '1':
                 conn.execute("INSERT OR IGNORE INTO name_enforce_all_guilds (guild_id) SELECT guild_id FROM name_enforced_guilds")
             conn.execute("DELETE FROM global_settings WHERE key = 'name_enforcement_on'")
+
+        # Used to list only people whose mute had ended while they were out of voice. For those who are muted right now,
+        # nobody wrote down who muted them in voice, so assume it was the bot, or they could stay silent forever
+        if has_table("pending_voice_unmutes"):
+            for table in ("pending_voice_unmutes", "muted_members"):
+                conn.execute(f"INSERT OR IGNORE INTO voice_muted_members (guild_id, user_id) SELECT guild_id, user_id FROM {table}")
+            conn.execute("DROP TABLE pending_voice_unmutes")
 
         add_column("giveaways", "required_role_id", "INTEGER")
         add_column("giveaways", "winners_json", "TEXT")

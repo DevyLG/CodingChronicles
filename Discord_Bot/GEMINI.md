@@ -19,7 +19,7 @@
 ## 3. Slash Commands & Permissions (`cogs/`)
 - **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Do not put `utils.py` logic into a Cog class.
 - **One Checkpoint**: `cogs/checkpoint.py` passes every message, edit and new member to the features in a fixed order, and stops at the first one that deals with it. Never add your own `on_message`, `on_raw_message_edit` or `on_member_join` listener to delete, punish or greet: write a method that returns whether it dealt with it, and add it to the lists at the top of that file. Listeners that only watch, like the audit log and raid counting, are fine.
-- **Mutes**: All of it lives in `cogs/mutes.py`. Other features use its `mute()` and `unmute()`, and `bot.is_muted()`.
+- **Mutes**: All of it lives in `cogs/mutes.py`. Other features use its `mute()` and `unmute()`, which do every step (timeout, voice, timer) and say what worked, and `bot.is_muted()`.
 - **Context Decorators**: Every `@app_commands.command` MUST explicitly declare install and context scopes:
   - **Server/Moderation commands**:
     `@app_commands.allowed_installs(guilds=True, users=False)`

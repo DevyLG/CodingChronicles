@@ -75,7 +75,7 @@ class MyBot(commands.Bot):
         self.bot_admins: dict[int, set[int]] = {}
         self.muted_members: dict[int, set[int]] = {}
         self.voicebanned_members: dict[int, set[int]] = {}
-        self.pending_voice_unmutes: dict[int, set[int]] = {}
+        self.voice_muted_members: dict[int, set[int]] = {}
         self.blocked_words: dict[int, set[str]] = {}
         self.filter_exempt_roles: dict[int, set[int]] = {}
         self.filter_exempt_channels: dict[int, set[int]] = {}
