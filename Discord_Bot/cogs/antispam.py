@@ -110,7 +110,7 @@ class AntiSpamCog(commands.Cog):
                 "• **Spam:** flooding, repeated messages and mass pings are deleted, and the member is timed out for 1 hour. `/unmute` lifts it.",
                 f"• **Raids:** if {RAID_JOINS} people join within a minute, new invites are paused for 1 hour.",
                 f"• **Invites to other servers:** {'deleted' if invites_blocked else 'allowed. Add `block_invites:True` to delete them'}.",
-                "Anyone who can manage messages is ignored, and so are the roles and channels in `/filter exemptions`."
+                "The server owner, bot admins and administrators are ignored, and so are the roles and channels in `/filter exemptions`."
             ]
             needed = {"moderate_members": "Time Out Members", "manage_messages": "Manage Messages", "manage_guild": "Manage Server"}
             missing = [f"**{label}**" for name, label in needed.items() if not getattr(guild.me.guild_permissions, name)]
@@ -127,8 +127,7 @@ class AntiSpamCog(commands.Cog):
         guild, author = message.guild, message.author
         if author.bot or not isinstance(author, discord.Member) or message.is_system():
             return True
-        is_staff = author.id in (self.bot.dev_id, guild.owner_id) or author.guild_permissions.manage_messages or self.bot.has("bot_admins", guild.id, author.id)
-        return is_staff or is_exempt(self.bot, message)
+        return self.bot.is_staff(guild, author) or is_exempt(self.bot, message)
 
     async def check_spam(self, message: discord.Message) -> bool:
         """Punishes spammers. Returns whether the message was part of spam."""

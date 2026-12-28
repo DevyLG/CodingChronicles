@@ -30,6 +30,7 @@
 - **Replying in Portable Commands**: They also run in servers and group chats the bot isn't in, where `channel.send`, voice states and the member list don't work. Answer through the interaction (`response` or `followup`), as `cogs/squads.py` and `cogs/polls.py` do.
 - **Command Groups**: Discord ignores install and context scopes on subcommands. Declare them on the `GroupCog` class or in `app_commands.Group(...)` as well.
 - **Authorization**: Restricted commands must use `@check_is_allowed()` from `cogs.utils` (which validates `bot.dev_id`, `guild.owner_id`, or `bot.bot_admins`), or `@check_is_owner()`, `@check_is_server_admin()` or `@check_is_dev()`. Use checks instead of `if` statements in the command, because `/help` uses them to decide what to show.
+- **Who Is Staff**: `bot.is_allowed(interaction)` decides who may use staff commands. `bot.is_staff(guild, user)` decides who automatic protection leaves alone: the owner, bot admins and administrators. Never write your own version.
 - **Role Hierarchy Safety**: Any command or button that assigns/removes roles MUST verify:
   1. `not role.is_default() and not role.managed and not role.permissions.administrator`
   2. `role < interaction.guild.me.top_role`

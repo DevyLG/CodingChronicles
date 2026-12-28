@@ -302,7 +302,7 @@ def test_a_giveaway_whose_entrants_all_left_does_not_say_nobody_entered(db):
 def test_invites_edited_into_a_message_are_deleted(before, after, deleted):
     async def run():
         bot = MagicMock(antispam_guilds={GUILD}, invite_block_guilds={GUILD}, honeypot_channels={}, filter_exempt_channels={}, filter_exempt_roles={}, dev_id=0)
-        bot.is_muted.return_value = bot.has.return_value = False
+        bot.is_muted.return_value = bot.has.return_value = bot.is_staff.return_value = False
         bot.fetch_invite = AsyncMock(return_value=Obj(guild=Obj(id=555)))
         bot.mod_log_channels = {}
         author = MagicMock(spec=discord.Member, id=USER, bot=False, roles=[], guild_permissions=discord.Permissions.none(), send=AsyncMock())
@@ -549,6 +549,29 @@ def test_someone_caught_by_the_honeypot_is_only_banned(tmp_path):
     member, warnings = asyncio.run(run())
     assert member.guild.ban.call_count == 1
     assert warnings == [] and not member.send.called
+
+@pytest.mark.parametrize("who, left_alone", [("owner", True), ("bot admin", True), ("administrator", True), ("moderator", False), ("member", False)])
+def test_every_protection_agrees_on_who_is_staff(tmp_path, who, left_alone):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            channel, trap = make_channel(), make_channel(TRAP)
+            guild = make_guild(channel, trap)
+            permissions = {"administrator": discord.Permissions.all(), "moderator": discord.Permissions(manage_messages=True)}
+            member = make_member(guild, permissions=permissions.get(who))
+            if who == "owner":
+                guild.owner_id = USER
+            if who == "bot admin":
+                await bot.add_to("bot_admins", GUILD, USER)
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.set_flag("antispam_guilds", GUILD, True)
+            await bot.set_value("honeypot_channels", GUILD, TRAP)
+            for text in ["badword"] + ["hello"] * 8:
+                await happens(bot, "on_message", make_message(member, channel, text))
+            warnings = await warnings_of(bot, member)
+            await happens(bot, "on_message", make_message(member, trap, "hello"))
+            return len(warnings), guild.ban.called
+
+    assert asyncio.run(run()) == ((0, False) if left_alone else (2, True))
 
 @pytest.mark.parametrize("event", ["on_message", "on_raw_message_edit"])
 def test_a_muted_members_message_is_only_deleted(tmp_path, event):

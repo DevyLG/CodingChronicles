@@ -225,7 +225,7 @@ class FilterCog(commands.Cog):
         if author.bot:
             return False
         words = self.bot.blocked_words.get(guild.id)
-        if not words or is_exempt(self.bot, message):
+        if not words or self.bot.is_staff(guild, author) or is_exempt(self.bot, message):
             return False
         matched = find_blocked_words(message.content, words)
         if not matched:

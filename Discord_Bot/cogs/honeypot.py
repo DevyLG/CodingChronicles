@@ -16,7 +16,7 @@ class HoneypotCog(commands.Cog):
         self.recently_caught: dict[tuple[int, int], float] = {}
 
     @app_commands.command(name="honeypot", description="Bans anyone who posts in a trap channel, to catch spam bots.")
-    @app_commands.describe(channel="The trap channel. Everyone who isn't an administrator gets banned for posting here")
+    @app_commands.describe(channel="The trap channel. Everyone but administrators and bot admins gets banned for posting here")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @app_commands.default_permissions(administrator=True)
@@ -72,9 +72,7 @@ class HoneypotCog(commands.Cog):
         guild, author = message.guild, message.author
         if self.bot.honeypot_channels.get(guild.id) != message.channel.id:
             return False
-        if author.bot or message.is_system() or author.id in (guild.owner_id, self.bot.dev_id):
-            return False
-        if isinstance(author, discord.Member) and author.guild_permissions.administrator:
+        if author.bot or message.is_system() or self.bot.is_staff(guild, author):
             return False
 
         try:

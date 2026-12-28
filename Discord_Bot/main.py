@@ -246,13 +246,20 @@ class MyBot(commands.Bot):
 
     # --- Shared checks ---
 
-    def is_allowed(self, interaction: discord.Interaction) -> bool:
-        """Whether the user is the developer, the server owner or a bot admin of this server."""
-        if interaction.user.id == self.dev_id:
+    def runs_bot(self, guild: discord.Guild | None, user_id: int) -> bool:
+        """Whether they are the developer, the server owner or a bot admin of this server."""
+        if user_id == self.dev_id:
             return True
-        if not interaction.guild:
-            return False
-        return interaction.user.id == interaction.guild.owner_id or self.has("bot_admins", interaction.guild.id, interaction.user.id)
+        return guild is not None and (user_id == guild.owner_id or self.has("bot_admins", guild.id, user_id))
+
+    def is_allowed(self, interaction: discord.Interaction) -> bool:
+        """Whether the user may use the staff commands here."""
+        return self.runs_bot(interaction.guild, interaction.user.id)
+
+    def is_staff(self, guild: discord.Guild, user: discord.abc.User) -> bool:
+        """Whether the word filter, spam protection and the honeypot leave this person alone: whoever runs the bot, and administrators."""
+        permissions = getattr(user, "guild_permissions", None)
+        return self.runs_bot(guild, user.id) or (permissions is not None and permissions.administrator)
 
     def is_muted(self, guild_id: int, user_id: int) -> bool:
         return self.has("muted_members", guild_id, user_id)
