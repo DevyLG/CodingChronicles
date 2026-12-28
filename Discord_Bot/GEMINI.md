@@ -24,10 +24,10 @@
   - **Server/Moderation commands**:
     `@app_commands.allowed_installs(guilds=True, users=False)`
     `@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)`
-  - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/teams`, `/siegeroulette dashboard`):
+  - **Portable Utility/Fun commands** (like `/roll`, `/choose`, `/coin`, `/remind`, `/teams`, `/poll`, `/siegeroulette dashboard`):
     `@app_commands.allowed_installs(guilds=True, users=True)`
     `@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)`
-- **Replying in Portable Commands**: They also run in servers and group chats the bot isn't in, where `channel.send`, voice states and the member list don't work. Answer through the interaction (`response` or `followup`), as `cogs/squads.py` does.
+- **Replying in Portable Commands**: They also run in servers and group chats the bot isn't in, where `channel.send`, voice states and the member list don't work. Answer through the interaction (`response` or `followup`), as `cogs/squads.py` and `cogs/polls.py` do.
 - **Command Groups**: Discord ignores install and context scopes on subcommands. Declare them on the `GroupCog` class or in `app_commands.Group(...)` as well.
 - **Authorization**: Restricted commands must use `@check_is_allowed()` from `cogs.utils` (which validates `bot.dev_id`, `guild.owner_id`, or `bot.bot_admins`), or `@check_is_owner()`, `@check_is_server_admin()` or `@check_is_dev()`. Use checks instead of `if` statements in the command, because `/help` uses them to decide what to show.
 - **Role Hierarchy Safety**: Any command or button that assigns/removes roles MUST verify:
@@ -37,6 +37,7 @@
 
 ## 4. UI Views, Modals & Background Tasks
 - **Persistent Views**: Any `discord.ui.View` meant to survive bot restarts must set `super().__init__(timeout=None)`, define explicit `custom_id` strings on all buttons, and be registered in `MyBot.register_persistent_views()` in `main.py`. Never change the `custom_id` of an existing button, or old messages stop working.
+- **Poll Bars**: The images in `poll_bars/` are the pieces of the colored bars in `/poll`. The bot uploads missing ones as its own emojis at startup. The names are explained in `cogs/polls.py`. To change an image, give it a new name, because the bot never replaces one it already uploaded.
 - **Interaction Timeouts**: If a command or button callback performs database writes, file I/O, or multiple API calls, call `await interaction.response.defer(ephemeral=True)` first and reply via `await interaction.followup.send(...)`.
 - **Mention Safety**: Whenever sending user-supplied text to a channel, explicitly restrict pings using `discord.AllowedMentions(everyone=False, roles=False)` unless explicitly authorized.
 - **Errors**: Use `SafeView` and `SafeModal` from `cogs.utils` so users get an answer when something breaks.

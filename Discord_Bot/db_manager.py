@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS polls (
 CREATE TABLE IF NOT EXISTS poll_votes (
     message_id INTEGER, user_id INTEGER, option_index INTEGER, PRIMARY KEY (message_id, user_id)
 );
+-- polls and poll_votes hold polls from before the card design. state_json is described in cogs/polls.py.
+-- end_time is when the bot still has to end the poll by itself, or NULL
+CREATE TABLE IF NOT EXISTS card_polls (
+    poll_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
+    end_time INTEGER, state_json TEXT
+);
 CREATE TABLE IF NOT EXISTS tournaments (
     tournament_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, host_id INTEGER, state_json TEXT, updated_at INTEGER
 );
@@ -349,7 +355,8 @@ class DatabaseManager:
                 data["enforced_names"].setdefault(guild_id, {})[user_id] = (nickname, state)
             data["tracked_messages"] = {
                 message_id for (message_id,) in conn.execute(
-                    "SELECT message_id FROM role_menus UNION SELECT message_id FROM giveaways UNION SELECT message_id FROM polls"
+                    "SELECT message_id FROM role_menus UNION SELECT message_id FROM giveaways UNION SELECT message_id FROM polls "
+                    "UNION SELECT message_id FROM card_polls WHERE message_id IS NOT NULL"
                 )
             }
             return data
@@ -418,7 +425,7 @@ class DatabaseManager:
 
         def work(conn):
             conn.executemany("DELETE FROM giveaway_entries WHERE giveaway_id IN (SELECT giveaway_id FROM giveaways WHERE message_id = ?)", ids)
-            for table in ("giveaways", "role_menus", "role_menu_options", "polls", "poll_votes"):
+            for table in ("giveaways", "role_menus", "role_menu_options", "polls", "poll_votes", "card_polls"):
                 conn.executemany(f"DELETE FROM {table} WHERE message_id = ?", ids)
         await self._transact(work)
 
@@ -569,11 +576,34 @@ class DatabaseManager:
 
     # --- Polls ---
 
-    async def async_create_poll(self, message_id: int, guild_id: int, channel_id: int, question: str, options_json: str):
-        await self._write(
-            "INSERT OR REPLACE INTO polls (message_id, guild_id, channel_id, question, options_json) VALUES (?, ?, ?, ?, ?)",
-            (message_id, guild_id, channel_id, question, options_json)
+    async def async_create_card_poll(self, guild_id: int | None, channel_id: int, end_time: int | None, state_json: str) -> int:
+        cursor = await self._write(
+            "INSERT INTO card_polls (guild_id, channel_id, end_time, state_json) VALUES (?, ?, ?, ?)", (guild_id, channel_id, end_time, state_json)
         )
+        return cursor.lastrowid
+
+    async def async_set_card_poll_message(self, poll_id: int, message_id: int):
+        await self._write("UPDATE card_polls SET message_id = ? WHERE poll_id = ?", (message_id, poll_id))
+
+    async def async_get_card_poll(self, poll_id: int) -> str | None:
+        row = await self._fetch_one("SELECT state_json FROM card_polls WHERE poll_id = ?", (poll_id,))
+        return row[0] if row else None
+
+    async def async_save_card_poll(self, poll_id: int, state_json: str):
+        await self._write("UPDATE card_polls SET state_json = ? WHERE poll_id = ?", (state_json, poll_id))
+
+    async def async_stop_card_poll_timer(self, poll_id: int):
+        await self._write("UPDATE card_polls SET end_time = NULL WHERE poll_id = ?", (poll_id,))
+
+    async def async_get_due_card_polls(self, now: int):
+        return await self._fetch(
+            "SELECT poll_id, channel_id, message_id, end_time FROM card_polls WHERE end_time <= ? AND message_id IS NOT NULL", (now,)
+        )
+
+    async def async_delete_card_poll(self, poll_id: int):
+        await self._write("DELETE FROM card_polls WHERE poll_id = ?", (poll_id,))
+
+    # Polls from before the card design
 
     async def async_load_all_polls(self):
         return await self._fetch("SELECT message_id, question, options_json FROM polls")

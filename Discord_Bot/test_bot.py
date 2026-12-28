@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, checkpoint, giveaways, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import announcements, antispam, autoroles, checkpoint, giveaways, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -1307,3 +1307,334 @@ def test_tournament_menus_and_buttons_work_after_a_restart(tmp_path):
                 assert len(known) == 1
                 await known[0][1].from_custom_id(None, item.item, known[0][0].fullmatch(item.item.custom_id))
     asyncio.run(play())
+
+
+# --- Polls ---
+
+class PollScreen:
+    """A poll's card, as people would see and click it, in a server the bot isn't in."""
+    def __init__(self, bot):
+        self.bot = bot
+        self.view, self.announced = None, []
+
+    def show(self, *args, view=None, ephemeral=False, **kwargs):
+        if not ephemeral:
+            assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
+            if view is not None:
+                self.view = view
+            else:
+                self.announced.append(args[0])
+        return Obj(message_id=555)
+
+    def person(self, user_id=USER):
+        interaction = make_interaction(self.bot, user_id)
+        interaction.guild.owner_id = 0
+        interaction.channel_id = CHANNEL
+        interaction.channel.send = AsyncMock(side_effect=discord_error(discord.Forbidden, 403, "Missing Access"))
+        interaction.response.is_done = MagicMock(return_value=True)
+        interaction.response.send_message.side_effect = self.show
+        interaction.followup.send.side_effect = self.show
+        interaction.edit_original_response = AsyncMock(side_effect=self.show)
+        return interaction
+
+    async def make(self, choices="Siege, Valorant, Minecraft", length=86400, **extras):
+        cog = self.bot.get_cog("PollsCog")
+        await cog.post(self.person(), "What tonight?", [c.strip() for c in choices.split(",")], length, **extras)
+        return self
+
+    def buttons(self) -> list:
+        return [item for item in self.view.walk_children() if hasattr(item, "custom_id")]
+
+    def labels(self) -> list[str]:
+        return [button.item.label for button in self.buttons()]
+
+    async def press(self, action, arg="", user_id=USER):
+        interaction = self.person(user_id)
+        button = next(b for b in self.buttons() if b.item.custom_id.split(":")[2:] == [action, str(arg)])
+        await button.callback(interaction)
+        interaction.channel.send.assert_not_called()
+        return interaction
+
+    async def submit(self, action, value, user_id=USER):
+        """Opens a button's form and sends it filled in."""
+        opened = await self.press(action, user_id=user_id)
+        if not opened.response.send_modal.called:
+            return opened
+        form, interaction = opened.response.send_modal.call_args.args[0], self.person(user_id)
+        if action == "add":
+            form.text._value = value
+        else:
+            form.choice._values = [value]
+        await form.on_submit(interaction)
+        return interaction
+
+    def text(self) -> str:
+        return json.dumps(self.view.to_components(), ensure_ascii=False)
+
+    async def state(self, poll_id=1):
+        return json.loads(await self.bot.db.async_get_card_poll(poll_id))
+
+    async def run_out(self):
+        """Makes the poll's time be up."""
+        state = await self.state()
+        state["end"] = int(time.time()) - 5
+        await self.bot.db.async_save_card_poll(1, json.dumps(state))
+        await self.bot.db._write("UPDATE card_polls SET end_time = ?", (state["end"],))
+
+def with_poll(tmp_path, play, *options, **extras):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await play(await PollScreen(bot).make(*options, **extras))
+    asyncio.run(run())
+
+def test_votes_can_be_moved_and_taken_back(tmp_path):
+    async def play(screen):
+        assert "voted for **Siege**" in told(await screen.press("vote", 0))
+        assert "voted for **Valorant**" in told(await screen.press("vote", 1))
+        assert [c["votes"] for c in (await screen.state())["choices"]] == [[], [USER], []]
+        assert "1 vote · 100%" in screen.text() and "Valorant** 👑" in screen.text()
+        assert "took back" in told(await screen.press("vote", 1))
+        assert "0 people voted" in screen.text()
+    with_poll(tmp_path, play)
+
+def test_simultaneous_votes_all_count(tmp_path):
+    async def play(screen):
+        await asyncio.gather(*(screen.press("vote", user_id % 3, user_id) for user_id in range(30, 60)))
+        assert [len(c["votes"]) for c in (await screen.state())["choices"]] == [10, 10, 10]
+        assert "30 people voted" in screen.text()
+    with_poll(tmp_path, play)
+
+def test_picking_several_shows_the_share_of_people(tmp_path):
+    async def play(screen):
+        await screen.press("vote", 0)
+        assert "**Siege**, **Valorant**" in told(await screen.press("vote", 1))
+        await screen.press("vote", 1, 10)
+        assert "2 votes · 100%" in screen.text() and "1 vote · 50%" in screen.text()
+        await screen.press("end")
+        assert "**Valorant** won, picked by 2 of 2 people" in screen.announced[0]
+    with_poll(tmp_path, play, multi=True)
+
+def test_only_the_maker_can_end_a_poll_and_the_winner_is_announced(tmp_path):
+    async def play(screen):
+        await screen.press("vote", 0, 10)
+        assert "Only <@3>" in told(await screen.press("end", user_id=10))
+        assert not screen.announced
+        before = screen.view
+        await screen.press("end")
+        assert "**Siege** won, with 1 of 1 vote!" in screen.announced[0]
+        assert not screen.buttons() and "Siege** 🏆" in screen.text()
+        screen.view = before  # Someone whose screen is out of date
+        assert "has ended" in told(await screen.press("vote", 1, 11))
+        assert "1 person voted" in screen.text() and len(screen.announced) == 1
+    with_poll(tmp_path, play)
+
+def test_a_tie_can_be_settled_once(tmp_path):
+    async def play(screen):
+        await screen.press("vote", 0, 10)
+        await screen.press("vote", 1, 11)
+        await screen.press("end")
+        assert "a tie between **Siege** and **Valorant**, with 1 vote each" in screen.announced[0]
+        assert screen.labels() == ["Pick for Us"]
+        assert "Only <@3>" in told(await screen.press("pick", user_id=10))
+        view = screen.view
+        await screen.press("pick")
+        picked = (await screen.state())["picked"]
+        assert picked in (0, 1) and "🏆" in screen.text() and not screen.buttons()
+        screen.view = view
+        await screen.press("pick")
+        assert (await screen.state())["picked"] == picked and len(screen.announced) == 2
+    with_poll(tmp_path, play)
+
+def test_nobody_voting_is_not_a_tie(tmp_path):
+    async def play(screen):
+        await screen.press("end")
+        assert "Nobody voted" in screen.announced[0] and not screen.buttons()
+    with_poll(tmp_path, play)
+
+def test_voters_can_be_looked_up_only_in_a_public_poll(tmp_path):
+    async def public(screen):
+        await screen.press("vote", 0, 10)
+        shown = (await screen.press("names", user_id=11)).followup.send.call_args
+        assert shown.kwargs["ephemeral"] and "<@10>" in shown.kwargs["embed"].description
+        assert "Votes are public" in screen.text()
+
+    async def private(screen):
+        await screen.press("vote", 0, 10)
+        assert "See Votes" not in screen.labels() and "<@10>" not in screen.text()
+        interaction = screen.person()
+        await polls.handle_press(interaction, 1, "names", "")
+        interaction.followup.send.assert_not_called()
+    for name, play, extras in (("a", public, {"public": True}), ("b", private, {})):
+        (tmp_path / name).mkdir()
+        with_poll(tmp_path / name, play, **extras)
+
+def test_friends_can_add_one_choice_each_and_the_maker_can_remove_it(tmp_path):
+    async def play(screen):
+        assert "Remove a Choice" not in screen.labels()
+        await screen.submit("add", "  Mario   Kart ", 10)
+        assert "**Mario Kart**" in screen.text()
+        assert "one per person" in told(await screen.submit("add", "Golf", 10))
+        assert "already in the poll" in told(await screen.submit("add", "SIEGE", 11))
+        await screen.press("vote", 3, 11)
+        assert "Only <@3>" in told(await screen.press("remove", user_id=10))
+        stale = screen.view
+        await screen.submit("remove", "3")
+        assert "Mario" not in screen.text() and "0 people voted" in screen.text()
+        await screen.submit("add", "Golf", 12)
+        screen.view = stale  # The old button must not vote for the choice that came after it
+        assert "was removed" in told(await screen.press("vote", 3, 13))
+        for user_id in range(20, 26):
+            await screen.submit("add", f"Game {user_id}", user_id)
+        assert len((await screen.state())["choices"]) == 10 and "Add a Choice" not in screen.labels()
+    with_poll(tmp_path, play, adding=True)
+
+def test_choices_are_fixed_unless_the_maker_allows_adding(tmp_path):
+    async def play(screen):
+        assert "Add a Choice" not in screen.labels()
+        with pytest.raises(polls.PollError):
+            polls.add_choice(await screen.state(), 10, "Golf")
+    with_poll(tmp_path, play)
+
+def test_a_poll_ends_on_time_where_the_bot_is_a_member(tmp_path):
+    async def play(screen):
+        await screen.press("vote", 0, 10)
+        await screen.run_out()
+        message = MagicMock(edit=AsyncMock(), reply=AsyncMock())
+        channel = MagicMock(get_partial_message=MagicMock(return_value=message))
+        screen.bot.get_channel = {CHANNEL: channel}.get
+        cog = screen.bot.get_cog("PollsCog")
+        message.edit.side_effect = discord_error(discord.DiscordServerError, 503)
+        await cog.end_loop.coro(cog)
+        assert not (await screen.state())["ended"]  # Tries again when Discord is back
+        message.edit.side_effect = None
+        await cog.end_loop.coro(cog)
+        await cog.end_loop.coro(cog)
+        channel.get_partial_message.assert_called_with(555)
+        message.reply.assert_awaited_once()
+        assert "**Siege** won" in message.reply.call_args.args[0] and not pings_everyone(message.reply.call_args)
+        assert (await screen.state())["ended"]
+    with_poll(tmp_path, play)
+
+def test_a_late_vote_does_not_count_and_ends_the_poll_where_the_bot_is_not_a_member(tmp_path):
+    async def play(screen):
+        await screen.press("vote", 0, 10)
+        await screen.run_out()
+        cog = screen.bot.get_cog("PollsCog")
+        screen.bot.get_channel = lambda channel_id: None
+        await cog.end_loop.coro(cog)
+        assert not screen.announced
+        assert "has ended" in told(await screen.press("vote", 1, 11))
+        assert "**Siege** won, with 1 of 1 vote!" in screen.announced[0]
+        assert not await screen.bot.db.async_get_due_card_polls(int(time.time()))
+    with_poll(tmp_path, play)
+
+def test_a_poll_can_run_without_an_end(tmp_path):
+    async def play(screen):
+        assert "Ends" not in screen.text() and (await screen.state())["end"] is None
+    with_poll(tmp_path, play, length=0)
+
+def test_poll_command_opens_a_form_and_the_form_makes_the_poll(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            screen, (cog, callback) = PollScreen(bot), command(bot, "poll")
+            interaction = screen.person()
+            await callback(cog, interaction, "What tonight?", None)
+            form = interaction.response.send_modal.call_args.args[0]
+            assert len(form.to_components()) == 4 and form.question.default == "What tonight?"
+
+            form.question._value, form.choices._value = "What tonight?", "Siege\n\nsiege\n"
+            form.length._values, form.extras._values = ["3600"], ["multi", "adding"]
+            sent = screen.person()
+            await form.on_submit(sent)
+            assert "2 to 10" in told(sent) and "What tonight?\nSiege" in told(sent)
+            assert screen.view is None
+
+            form.choices._value = "🎯 Siege, ranked\nValorant"
+            await form.on_submit(screen.person())
+            state = await screen.state()
+            assert [c["text"] for c in state["choices"]] == ["🎯 Siege, ranked", "Valorant"]
+            assert (state["multi"], state["public"], state["adding"]) == (True, False, True)
+            assert 3590 < state["end"] - time.time() <= 3600
+
+            await callback(cog, screen.person(), "Typed?", "A, B|C")
+            assert [c["text"] for c in (await screen.state(2))["choices"]] == ["A, B", "C"]
+    asyncio.run(play())
+
+def test_the_biggest_poll_fits_on_a_card(monkeypatch):
+    pieces = {name[:-4] for name in os.listdir(polls.BAR_FOLDER)}
+    monkeypatch.setattr(polls, "bar_emojis", {name: f"<:{name}:1234567890123456789>" for name in pieces})
+    state = polls.new_poll("q" * 250, [f"{i}" + "c" * 79 for i in range(10)], 10 ** 18, 1800000000, True, True, True)
+    for choice in state["choices"]:
+        choice["added"], choice["votes"] = True, list(range(1000))
+    for state["ended"] in (False, True):
+        view = polls.build_card(1, state)
+        assert view.total_children_count <= 40
+        assert view.content_length() <= 4000
+
+def test_every_bar_uses_images_that_exist(monkeypatch):
+    names = {name[:-4] for name in os.listdir(polls.BAR_FOLDER)}
+    monkeypatch.setattr(polls, "bar_emojis", {name: f"{name} " for name in names})
+    used = {name for color in range(12) for share in range(1001) for name in polls.draw_bar(share / 1000, color).split()}
+    assert used == names
+    assert polls.draw_bar(0.001, 0) != polls.draw_bar(0, 0) and polls.draw_bar(0.999, 0) != polls.draw_bar(1, 0)
+
+def test_bar_images_are_uploaded_only_once(monkeypatch):
+    monkeypatch.setattr(polls, "bar_emojis", {})
+    on_discord = []
+
+    async def create(name, image):
+        assert image.startswith(b"\x89PNG")
+        emoji = MagicMock(__str__=lambda self: f"<:{name}:1>")
+        emoji.name = name
+        on_discord.append(emoji)
+        return emoji
+    bot = MagicMock(fetch_application_emojis=AsyncMock(side_effect=lambda: list(on_discord)), create_application_emoji=AsyncMock(side_effect=create))
+    asyncio.run(polls.upload_bar_emojis(bot))
+    asyncio.run(polls.upload_bar_emojis(bot))
+    assert len(on_discord) == len(polls.bar_emojis) == bot.create_application_emoji.await_count
+
+def test_poll_buttons_work_after_a_restart(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            before = await PollScreen(bot).make()
+            cards = before.view.to_components()
+        async with running_bot(tmp_path) as bot:
+            # Goes through discord.py's own handling of a click on a message it has never seen
+            data = {
+                "id": "555", "channel_id": "2", "author": {"id": "99", "username": "bot", "discriminator": "0", "avatar": None}, "content": "",
+                "timestamp": "2026-12-27T00:00:00+00:00", "edited_timestamp": None, "tts": False, "mention_everyone": False, "mentions": [],
+                "mention_roles": [], "attachments": [], "embeds": [], "pinned": False, "type": 0, "flags": 1 << 15, "components": cards
+            }
+            screen = PollScreen(bot)
+            interaction = screen.person()
+            interaction.message = discord.Message(state=bot._connection, channel=MagicMock(id=2), data=data)
+            interaction.data = {"custom_id": "cardpoll:1:vote:1", "component_type": 2}
+            store = bot._connection._view_store
+            [(pattern, factory)] = [(p, f) for p, f in store._dynamic_items.items() if p.fullmatch("cardpoll:1:vote:1")]
+            await store.schedule_dynamic_item_call(2, factory, interaction, "cardpoll:1:vote:1", pattern.fullmatch("cardpoll:1:vote:1"))
+            assert "voted for **Valorant**" in told(interaction)
+            assert (await screen.state())["choices"][1]["votes"] == [USER]
+    asyncio.run(play())
+
+def test_polls_from_the_old_version_still_take_votes(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            await bot.db._write("INSERT INTO polls VALUES (?, ?, ?, ?, ?)", (77, GUILD, CHANNEL, "Old?", json.dumps(["Yes", "No"])))
+            await bot.load_data()
+            assert 77 in bot.tracked_messages
+            await bot.register_persistent_views()
+            message_id, question, options = (await bot.db.async_load_all_polls())[0]
+            interaction = make_interaction(bot)
+            interaction.message.edit = AsyncMock()
+            await polls.PollView(message_id, question, json.loads(options)).children[1].callback(interaction)
+            assert "**1** (100%)" in interaction.message.edit.call_args.kwargs["embed"].description
+    asyncio.run(play())
+
+def test_deleting_a_poll_message_forgets_the_poll(tmp_path):
+    async def play(screen):
+        assert 555 in screen.bot.tracked_messages
+        await screen.bot.load_data()
+        assert 555 in screen.bot.tracked_messages
+        await screen.bot.db.async_forget_messages({555})
+        assert await screen.bot.db.async_get_card_poll(1) is None
+    with_poll(tmp_path, play)
