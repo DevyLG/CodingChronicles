@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, checkpoint, giveaways, polls, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import announcements, antispam, autoroles, checkpoint, giveaways, players, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -340,9 +340,9 @@ def test_people_who_sign_up_with_the_same_name_can_be_told_apart(choice):
     state = cup(0, choice, team_size=1, started=False)
     for user_id, name in ((1, "Alex"), (2, "Alex"), (3, "Sam"), (4, "x" * 32), (5, "x" * 32)):
         act(state, "join", user_id=user_id, name=name)
-    names = list(tournament.shown_names(state).values())
+    names = list(players.shown_names(state["signups"]).values())
     assert names[:3] == ["Alex", "Alex (2)", "Sam"]
-    assert len(set(names)) == 5 and max(map(len, names)) <= tournament.NAME_LENGTH
+    assert len(set(names)) == 5 and max(map(len, names)) <= players.NAME_LENGTH
 
 @pytest.mark.parametrize("final_wins", (1, 2))
 @pytest.mark.parametrize("teams", range(2, tournament.MAX_TEAMS + 1))
@@ -1250,7 +1250,7 @@ def test_only_your_own_team_can_see_its_strat(siege_pools):
         squads.secret_strats(state, 1234)
 
 def test_the_host_can_pass_on_the_strat_of_a_team_that_was_typed_in(siege_pools):
-    state = squads.new_squad(USER, {squads.guest_key(name): name for name in "abcd"})
+    state = squads.new_squad(USER, {players.guest_key(name): name for name in "abcd"})
     squads.split(state)
     squads.roll(state)
     seen = squads.secret_strats(state, USER)
@@ -1360,7 +1360,7 @@ def test_a_whole_siege_night_where_the_bot_is_not_a_member(tmp_path):
             assert all(f"Friend {user_id}" in screen.text() for user_id in range(10, 15))
 
             # Only the person who started it has the controls
-            for label in ("Split", "Roll Attack", "Type Names", "Move Down", "End"):
+            for label in ("Split", "Roll Attack", "Edit Players", "Move Down", "End"):
                 assert "Only <@3>" in told(await screen.click(label, 10))
             assert not screen.embed.fields
 
@@ -1393,12 +1393,26 @@ def test_typed_names_split_right_away_and_can_be_changed(tmp_path):
         async with running_bot(tmp_path) as bot:
             screen = await open_screen(bot, "Ann, Bob, Cat, Ann")
             assert sorted(len(field.value.split("\n")) for field in screen.embed.fields) == [1, 2]
-            form = await screen.click("Type Names")
+            form = await screen.click("Edit Players")
             modal = form.response.send_modal.call_args.args[0]
             assert modal.names.default.count(",") == 2
             modal.names._value = "Ann, Cat, Dan"
             await modal.on_submit(screen.person(USER))
             assert "Dan" in screen.text() and "Bob" not in screen.text()
+    asyncio.run(play())
+
+def test_the_host_can_take_out_a_friend_who_left_without_pressing_leave(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            screen = await open_screen(bot)
+            for user_id in (10, 11):
+                await screen.click("Join", user_id, f"Friend {user_id}")
+            await screen.click("Split")
+            modal = (await screen.click("Edit Players")).response.send_modal.call_args.args[0]
+            modal.names._value, modal.removed._values = "Console Carl", ["10"]
+            await modal.on_submit(screen.person(USER))
+            assert "Friend 10" not in screen.text() and "Friend 11" in screen.text() and "Console Carl" in screen.text()
+            assert sorted(len(field.value.split("\n")) for field in screen.embed.fields) == [1, 2]
     asyncio.run(play())
 
 def test_a_squad_keeps_working_after_a_restart_and_closes_when_forgotten(tmp_path, monkeypatch):

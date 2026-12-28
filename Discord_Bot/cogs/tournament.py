@@ -5,8 +5,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.live import ActionError, LiveMessage
-from cogs.squads import MAX_PLAYERS, NAME_LENGTH, SIEGE_TEAM_SIZE, gather_players, guest_key, is_guest
-from cogs.utils import SafeModal, clean_name, number_repeats, split_names
+from cogs.players import NAME_LENGTH, PlayersModal, add, edits, gather_players, guest_key, player, shown_names
+from cogs.squads import SIEGE_TEAM_SIZE
 
 MAX_TEAMS = 32
 TEAM_SIZES = (1, 2, 3, 4, 5, 6, 8, 10)
@@ -97,7 +97,7 @@ class Bracket:
 # --- State ---
 # A tournament's state is a small dict saved as JSON:
 #   title, host (user ID), mode ("mixup" or "knockout"), team_size, signups ({key: name}), cancelled, rematch (Play Again was used)
-#   A player's key is their user ID, or "name:<name>" if the host typed them in.
+#   Players and their keys are explained in cogs/players.py.
 # Mix-Up:
 #   target (points to win), started, match ({teams: two lists of keys, bench: keys}, or None if nobody can play),
 #   history (finished matches, with the winning side), champion (key or None)
@@ -122,10 +122,6 @@ def has_started(state: dict) -> bool:
 
 def current_format(state: dict) -> str:
     return f"mix{state['target']}" if is_mixup(state) else "knockout"
-
-def shown_names(state: dict, limit: int = NAME_LENGTH) -> dict[str, str]:
-    """What to call each player, keeping people with the same name apart."""
-    return dict(zip(state["signups"], number_repeats([name[:limit] for name in state["signups"].values()], NAME_LENGTH)))
 
 # --- Mix-Up ---
 
@@ -177,9 +173,7 @@ def settle(state: dict):
 
 def add_player(state: dict, key: str, name: str):
     """Latecomers start on 0 points and fill up the smaller team, or wait for the next match."""
-    if len(state["signups"]) >= MAX_PLAYERS:
-        raise ActionError(f"❌ This tournament is full. The limit is {MAX_PLAYERS} players.")
-    state["signups"][key] = name
+    add(state["signups"], key, name)
     if not has_started(state):
         return
     if not state["match"]:
@@ -246,7 +240,7 @@ def teams_playing(state: dict) -> tuple[dict[str, str], list[list[str]]] | None:
     if is_mixup(state):
         if not state["match"]:
             return None
-        names, teams = shown_names(state), state["match"]["teams"]
+        names, teams = shown_names(state["signups"]), state["match"]["teams"]
     else:
         bracket = bracket_of(state)
         if not (current := current_match(state, bracket)):
@@ -321,7 +315,7 @@ def build_embed(state: dict) -> discord.Embed:
     return embed
 
 def draw_signups(state: dict, name_limit: int) -> discord.Embed:
-    listing = "\n".join(f"• {discord.utils.escape_markdown(name)}" for name in shown_names(state, name_limit).values())
+    listing = "\n".join(f"• {discord.utils.escape_markdown(name)}" for name in shown_names(state["signups"], name_limit).values())
     embed = discord.Embed(
         title=f"🏆 {state['title']}",
         description=f"Hosted by <@{state['host']}>\nPress **Join** to play.\n\n{FORMATS[current_format(state)][2]}",
@@ -335,7 +329,7 @@ def draw_signups(state: dict, name_limit: int) -> discord.Embed:
     return embed
 
 def draw_mixup(state: dict, name_limit: int) -> discord.Embed:
-    names = shown_names(state, name_limit)
+    names = shown_names(state["signups"], name_limit)
     number = len(state["history"]) + 1
 
     if state["champion"]:
@@ -506,7 +500,7 @@ def join_or_leave(state: dict, action: str, user: discord.abc.User):
     if action == "join":
         if key in state["signups"]:
             raise ActionError("✅ You're already in.")
-        add_player(state, key, clean_name(user.display_name, NAME_LENGTH) or key)
+        add_player(state, *player(user))
     else:
         if key not in state["signups"]:
             raise ActionError("ℹ️ You aren't in this tournament.")
@@ -528,7 +522,7 @@ def set_up(state: dict, action: str, arg: str):
         teams = -(-count // state["team_size"])
         if teams > MAX_TEAMS:
             raise ActionError(f"❌ That would make {teams} teams, and the limit is {MAX_TEAMS}. Pick a bigger team size.")
-        names = shown_names(state)
+        names = shown_names(state["signups"])
         state["keys"] = {name: key for key, name in names.items()}
         state["players"] = list(names.values())
         state["teams"] = make_teams(state["players"], state["team_size"], state["shuffle"])
@@ -573,7 +567,7 @@ class TournamentMessage(LiveMessage):
         return "❌ Only the tournament host or server staff can do that."
 
     def form(self, message_id, state, action, user_id):
-        return PlayersModal(message_id, state)
+        return PlayersModal(state["signups"], lambda interaction, changes: self.run(interaction, message_id, action, changes))
 
     def draw(self, message_id, state):
         return {"embed": build_embed(state), "view": build_view(message_id, state)}
@@ -619,37 +613,14 @@ def edit_players(state: dict, typed: list[str], removed: list[str]):
     """Takes out the picked players, and makes the typed-in ones match the list."""
     if state["cancelled"] or (has_started(state) and (not is_mixup(state) or state["champion"])):
         raise ActionError("❌ The players can't be changed anymore.")
-    wanted = {guest_key(name): name for name in typed}
-    for key in [key for key in state["signups"] if key in removed or (is_guest(key) and key not in wanted)]:
+    gone, new = edits(state["signups"], typed, removed)
+    for key in gone:
         # Taking someone out can end a tiebreaker, and then the rest stays as it was
         if not state["champion"]:
             remove_player(state, key)
-    for key, name in wanted.items():
-        if key not in state["signups"] and not state["champion"]:
+    for key, name in new.items():
+        if not state["champion"]:
             add_player(state, key, name)
-
-class PlayersModal(SafeModal, title="Edit players"):
-    def __init__(self, tournament_id: int, state: dict):
-        super().__init__()
-        self.tournament_id = tournament_id
-        self.names = discord.ui.TextInput(
-            style=discord.TextStyle.paragraph, required=False, max_length=4000, placeholder="Ann, Bob, Cat",
-            default=", ".join(name for key, name in state["signups"].items() if is_guest(key))
-        )
-        self.add_item(discord.ui.Label(
-            text="Players who can't press Join", description="Names, separated by commas. Delete a name to take them out.",
-            component=self.names
-        ))
-        # A menu holds 25 people at most
-        options = [discord.SelectOption(label=name, value=key) for key, name in shown_names(state).items() if not is_guest(key)][:25]
-        self.removed = None
-        if options:
-            self.removed = discord.ui.Select(options=options, required=False, min_values=0, max_values=len(options), placeholder="Nobody")
-            self.add_item(discord.ui.Label(text="Take out", description="For someone who left without pressing Leave.", component=self.removed))
-
-    async def on_submit(self, interaction: discord.Interaction):
-        names = [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)]
-        await live.run(interaction, self.tournament_id, "edit", (names, self.removed.values if self.removed else []))
 
 # --- Menus ---
 # Like the buttons, these keep working after a restart.
@@ -708,8 +679,7 @@ class TournamentCog(commands.Cog):
         if signups is None:
             return
         if not signups:
-            user = interaction.user
-            signups = {str(user.id): clean_name(user.display_name, NAME_LENGTH) or str(user.id)}
+            signups = dict([player(interaction.user)])
         await interaction.response.defer()
         await live.post_new(interaction, new_tournament(name, interaction.user.id, signups))
 

@@ -3,12 +3,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.live import ActionError, LiveMessage
+from cogs.players import NAME_LENGTH, PlayersModal, add, edits, gather_players, is_guest, player
 from cogs.siegeroulette import ATTACK_COLOR, DEFENSE_COLOR, pick_loadout, siege
-from cogs.utils import SafeModal, clean_name, number_repeats, respond, split_names, truncate
+from cogs.utils import number_repeats, respond, truncate
 
 MAX_TEAMS = 25
-MAX_PLAYERS = 100
-NAME_LENGTH = 32
 SIEGE_TEAM_SIZE = 5
 REMEMBERED_OPS = 3
 REMEMBERED_STRATS = 10
@@ -21,13 +20,7 @@ SIDES = {"attack": ("⚔️", "Attack"), "defense": ("🛡️", "Defense")}
 #   teams (lists of keys, or None while everyone is one squad), round (0 before the first roll),
 #   sides (one per team in this round), picks ({key: {op, loadout, rerolled}}), strats (one per team),
 #   recent_ops ({key: latest operators}), recent_strats
-# A player's key is their user ID, or "name:<name>" if the host typed them in.
-
-def guest_key(name: str) -> str:
-    return f"name:{name}"
-
-def is_guest(key: str) -> bool:
-    return key.startswith("name:")
+# Players and their keys are explained in cogs/players.py.
 
 def new_squad(host_id: int, players: dict[str, str], team_count: int = 2, team_size: int | None = None) -> dict:
     return {
@@ -68,9 +61,7 @@ def split(state: dict):
 
 def add_player(state: dict, key: str, name: str):
     """Latecomers go on the smallest team, and get an operator if a round is being played."""
-    if len(state["players"]) >= MAX_PLAYERS:
-        raise ActionError(f"❌ This squad is full. The limit is {MAX_PLAYERS} players.")
-    state["players"][key] = name
+    add(state["players"], key, name)
     if state["teams"]:
         min(state["teams"], key=len).append(key)
     index = group_of(state, key)
@@ -84,14 +75,12 @@ def remove_player(state: dict, key: str):
         if key in team:
             team.remove(key)
 
-def set_guests(state: dict, names: list[str]):
-    """Replaces the typed-in players, leaving the ones that stay where they are."""
-    wanted = {guest_key(name): name for name in names}
-    for key in [key for key in state["players"] if is_guest(key) and key not in wanted]:
+def edit_players(state: dict, typed: list[str], removed: list[str]):
+    gone, new = edits(state["players"], typed, removed)
+    for key in gone:
         remove_player(state, key)
-    for key, name in wanted.items():
-        if key not in state["players"]:
-            add_player(state, key, name)
+    for key, name in new.items():
+        add_player(state, key, name)
 
 # --- Siege ---
 
@@ -241,7 +230,7 @@ def build_view(squad_id: int, state: dict) -> discord.ui.View:
             button("next", "Next Round" if playing else "Roll Siege", "🎯", 1, style.success, state["round"])
         button("merge", "One Squad", "👥", 1)
 
-    button("names", "Type Names", "✏️", 2)
+    button("names", "Edit Players", "✏️", 2)
     button("move", "Move Down", "⬇️", 2)
     button("end", "End", "🛑", 2, style.danger)
     return view
@@ -256,7 +245,7 @@ def apply_action(state: dict, action: str, arg: str, user: discord.abc.User):
     if action == "join":
         if key in state["players"]:
             raise ActionError("✅ You're already in.")
-        add_player(state, key, clean_name(user.display_name, NAME_LENGTH) or key)
+        add_player(state, *player(user))
     elif action == "leave":
         if key not in state["players"]:
             raise ActionError("ℹ️ You aren't in this squad.")
@@ -286,7 +275,7 @@ class SquadMessage(LiveMessage):
         return f"❌ Only <@{state['host']}> can do that. You can start your own squad with `/teams`."
 
     def form(self, message_id, state, action, user_id):
-        return NamesModal(message_id, state)
+        return PlayersModal(state["players"], lambda interaction, changes: self.run(interaction, message_id, action, changes))
 
     def draw(self, message_id, state):
         return {"embed": build_embed(state), "view": build_view(message_id, state)}
@@ -308,51 +297,14 @@ class SquadMessage(LiveMessage):
             await self.move_down(interaction, message_id, state)
         else:
             if action == "names":
-                set_guests(state, arg)
+                edit_players(state, *arg)
             else:
                 apply_action(state, action, arg, interaction.user)
             await self.update(interaction, message_id, state)
 
 live = SquadMessage()
 
-class NamesModal(SafeModal, title="Players who can't press Join"):
-    names = discord.ui.TextInput(
-        label="Names, separated by commas", style=discord.TextStyle.paragraph, required=False, max_length=4000,
-        placeholder="Delete a name to take them out"
-    )
-
-    def __init__(self, squad_id: int, state: dict):
-        super().__init__()
-        self.squad_id = squad_id
-        self.names.default = ", ".join(name for key, name in state["players"].items() if is_guest(key))
-
-    async def on_submit(self, interaction: discord.Interaction):
-        names = [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)]
-        await live.run(interaction, self.squad_id, "names", names)
-
 # --- Commands ---
-
-async def gather_players(interaction: discord.Interaction, typed: str | None, use_voice: bool) -> dict[str, str] | None:
-    """The players named in a command, as {key: name}, or None after telling the user what went wrong."""
-    roster = {}
-    if use_voice:
-        if not interaction.guild_id or not interaction.client.get_guild(interaction.guild_id):
-            await respond(interaction, "❌ I can only see voice channels in servers I'm in. Leave that option off and let people press **Join**.")
-            return None
-        member = interaction.guild.get_member(interaction.user.id)
-        if not member or not member.voice or not member.voice.channel:
-            await respond(interaction, "❌ Join a voice channel in this server first, then try again.")
-            return None
-        roster = {str(m.id): clean_name(m.display_name, NAME_LENGTH) or str(m.id) for m in member.voice.channel.members if not m.bot}
-    # Skip names typed twice and people already added from voice
-    in_voice = set(roster.values())
-    for name in (clean_name(name, NAME_LENGTH) for name in split_names(typed or "")):
-        if name not in in_voice:
-            roster[guest_key(name)] = name
-    if len(roster) > MAX_PLAYERS:
-        await respond(interaction, f"❌ That's too many. The limit is {MAX_PLAYERS} players.")
-        return None
-    return roster
 
 class SquadsCog(commands.Cog):
     def __init__(self, bot):
@@ -366,9 +318,7 @@ class SquadsCog(commands.Cog):
 
     async def open_for(self, interaction: discord.Interaction, team_count: int = 2, team_size: int | None = None):
         """Posts a Join screen that only has the host on it."""
-        user = interaction.user
-        name = clean_name(user.display_name, NAME_LENGTH) or str(user.id)
-        await self.open(interaction, new_squad(user.id, {str(user.id): name}, team_count, team_size))
+        await self.open(interaction, new_squad(interaction.user.id, dict([player(interaction.user)]), team_count, team_size))
 
     async def open_match(self, interaction: discord.Interaction, players: dict[str, str], teams: list[list[str]]):
         """Posts a Squad Roll for teams that were already made, like a tournament match."""

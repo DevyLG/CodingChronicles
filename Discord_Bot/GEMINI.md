@@ -51,4 +51,5 @@
 - **Mod Logging**: Use `log_mod_action(...)` for staff actions and `send_log(...)` for automatic alerts, both from `cogs/logs.py`. Everything that posts to a log channel or chooses one goes through that file.
 - **Console Output**: Use `logging.getLogger("bot.<feature>")`, never `print()`.
 - **Tests**: `python -m pytest` in this folder runs `test_bot.py` against made-up servers. It never uses the real token or database. Add a failing test before fixing a bug.
+- **Players**: Who is in a squad or tournament, typed-in names and the Edit Players form live in `cogs/players.py`.
 - **Shared Helpers**: Parse durations, colors and name lists with the helpers in `cogs/utils.py`.
