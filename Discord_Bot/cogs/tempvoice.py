@@ -9,18 +9,139 @@ from cogs.utils import SafeModal, SafeView, check_is_allowed
 log = logging.getLogger("bot.tempvoice")
 
 RENAME_WAIT_SECONDS = 8
+LOBBY_COOLDOWN_SECONDS = 10
+
+class LobbyError(Exception):
+    """A message to show the user instead of doing what they asked."""
+
+class Lobbies:
+    """The temporary voice channels and who owns them. The buttons and events only talk to this.
+
+    A lobby is remembered until its channel is really gone, so a failed delete or an outage is made up for later.
+    """
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.owners: dict[int, int] = {}  # {channel: owner}
+        self.guilds: dict[int, int] = {}  # {channel: server}
+
+    async def load(self):
+        for channel_id, guild_id, owner_id in await self.bot.db.async_get_all_temp_voices():
+            self.owners[channel_id], self.guilds[channel_id] = owner_id, guild_id
+
+    def __contains__(self, channel: discord.abc.Snowflake) -> bool:
+        return channel.id in self.owners
+
+    def check_owner(self, interaction: discord.Interaction) -> discord.VoiceChannel:
+        """The lobby they clicked in. Raises LobbyError unless they own it or run the bot."""
+        channel = interaction.channel
+        if not channel or channel not in self:
+            raise LobbyError("❌ This is not an active temporary voice channel.")
+        if self.owners[channel.id] != interaction.user.id and not self.bot.is_allowed(interaction):
+            raise LobbyError("❌ Only the channel owner can use these controls.")
+        return channel
+
+    async def create(self, owner: discord.Member, category: discord.CategoryChannel | None) -> discord.VoiceChannel:
+        """Makes a lobby and moves its owner there. If that fails, the lobby is taken away again."""
+        channel = await self._create_channel(owner, f"🔊 {owner.display_name}'s Lobby"[:100], category)
+        self.owners[channel.id], self.guilds[channel.id] = owner.id, owner.guild.id
+        try:
+            await self.bot.db.async_add_temp_voice(channel.id, owner.guild.id, owner.id)
+            await owner.move_to(channel)
+        except Exception:
+            await self.remove_if_empty(channel)
+            raise
+        return channel
+
+    async def _create_channel(self, owner: discord.Member, name: str, category: discord.CategoryChannel | None) -> discord.VoiceChannel:
+        """Gives it its category's permissions, so lobbies in private categories stay private."""
+        guild = owner.guild
+        reason = f"Temporary voice channel for {owner}"
+        access = {"view_channel": True, "manage_channels": True, "connect": True, "move_members": True}
+
+        overwrites = dict(category.overwrites) if category else {}
+        # The bot needs its own access too, or locking the lobby would lock it out
+        for target in (guild.me, owner):
+            overwrite = category.overwrites_for(target) if category else discord.PermissionOverwrite()
+            overwrite.update(**access)
+            overwrites[target] = overwrite
+        try:
+            return await guild.create_voice_channel(name=name, category=category, overwrites=overwrites, reason=reason)
+        except discord.Forbidden:
+            if not category:
+                raise
+
+        # The category uses permissions the bot doesn't hold itself; let Discord copy them instead
+        channel = await guild.create_voice_channel(name=name, category=category, reason=reason)
+        try:
+            for target in (guild.me, owner):
+                await channel.set_permissions(target, reason=reason, **access)
+        except discord.HTTPException as e:
+            log.error(f"Could not give {owner} permissions on their lobby: {e}")
+        return channel
+
+    async def claim(self, channel: discord.VoiceChannel, user: discord.Member):
+        """Makes someone in the lobby its owner, if the current one has left."""
+        if not channel or channel not in self:
+            raise LobbyError("❌ This is not an active temporary voice channel.")
+        previous = self.owners[channel.id]
+        if previous == user.id:
+            raise LobbyError("👑 You already own this voice channel!")
+        if user.id not in channel.voice_states:
+            raise LobbyError("❌ You must be connected to this voice channel to claim it.")
+        if previous in channel.voice_states:
+            raise LobbyError("❌ The current owner is still inside this voice channel.")
+
+        await self.bot.db.async_update_temp_voice_owner(channel.id, user.id)
+        self.owners[channel.id] = user.id
+        try:
+            await channel.set_permissions(user, manage_channels=True, connect=True, move_members=True, reason="TempVoice channel claimed")
+            # Take the previous owner's channel permissions away
+            for target in list(channel.overwrites):
+                if target.id == previous and isinstance(target, discord.Member):
+                    await channel.set_permissions(target, overwrite=None, reason="TempVoice channel claimed by someone else")
+        except discord.HTTPException as e:
+            log.error("Could not update the permissions of a claimed lobby: %s", e)
+
+    async def remove_if_empty(self, channel: discord.VoiceChannel):
+        if channel.voice_states:
+            return
+        try:
+            await channel.delete(reason="Temporary voice channel empty.")
+        except discord.NotFound:
+            pass  # Already deleted by hand
+        except discord.HTTPException as e:
+            log.error("Could not delete the empty lobby %s; trying again after the next restart: %s", channel.id, e)
+            return
+        await self._forget(channel.id)
+
+    async def tidy(self, guild: discord.Guild):
+        """Catches up with what happened while the bot couldn't see this server."""
+        if guild.unavailable:
+            return  # An outage hides every channel, so nothing can be said about them
+        for channel_id in [channel_id for channel_id, guild_id in self.guilds.items() if guild_id == guild.id]:
+            if channel := guild.get_channel(channel_id):
+                await self.remove_if_empty(channel)
+            else:
+                await self._forget(channel_id)
+
+    async def _forget(self, channel_id: int):
+        await self.bot.db.async_delete_temp_voice(channel_id)
+        self.owners.pop(channel_id, None)
+        self.guilds.pop(channel_id, None)
+
+def lobbies_of(interaction: discord.Interaction) -> Lobbies:
+    cog = interaction.client.get_cog("tempvoice")
+    if not cog:
+        raise LobbyError("❌ Temporary voice system is unavailable.")
+    return cog.lobbies
 
 def _check_temp_owner(interaction: discord.Interaction):
-    """Returns (channel, error_msg) if user owns the temp voice channel or is bot-allowed."""
-    cog = interaction.client.get_cog("tempvoice")
-    if not cog or not interaction.channel:
-        return None, "❌ Temporary voice system is unavailable."
-    info = cog.active_temp_channels.get(interaction.channel.id)
-    if not info:
-        return None, "❌ This is not an active temporary voice channel."
-    if info["owner_id"] != interaction.user.id and not interaction.client.is_allowed(interaction):
-        return None, "❌ Only the channel owner can use these controls."
-    return interaction.channel, None
+    """Returns (channel, None), or (None, why they can't use the controls)."""
+    try:
+        return lobbies_of(interaction).check_owner(interaction), None
+    except LobbyError as e:
+        return None, str(e)
 
 class TempVoiceRenameModal(SafeModal, title="Rename Voice Channel"):
     name_input = discord.ui.TextInput(
@@ -221,46 +342,12 @@ class TempVoiceControlView(SafeView):
 
     @discord.ui.button(label="Claim Channel", style=discord.ButtonStyle.secondary, emoji="👑", row=1, custom_id="tempvoice_btn_claim")
     async def btn_claim(self, interaction: discord.Interaction, button: discord.ui.Button):
-        cog = interaction.client.get_cog("tempvoice")
-        if not cog or not interaction.channel:
-            await interaction.response.send_message("❌ Temporary voice system is unavailable.", ephemeral=True)
-            return
-
-        info = cog.active_temp_channels.get(interaction.channel.id)
-        if not info:
-            await interaction.response.send_message("❌ This is not an active temporary voice channel.", ephemeral=True)
-            return
-
-        if info["owner_id"] == interaction.user.id:
-            await interaction.response.send_message("👑 You already own this voice channel!", ephemeral=True)
-            return
-
-        if not isinstance(interaction.channel, discord.VoiceChannel) or interaction.user not in interaction.channel.members:
-            await interaction.response.send_message("❌ You must be connected to this voice channel to claim it.", ephemeral=True)
-            return
-
-        if any(m.id == info["owner_id"] for m in interaction.channel.members):
-            await interaction.response.send_message("❌ The current owner is still inside this voice channel.", ephemeral=True)
-            return
-
         await interaction.response.defer(ephemeral=True)
-        previous_owner_id = info["owner_id"]
-        info["owner_id"] = interaction.user.id
-        await interaction.client.db.async_update_temp_voice_owner(interaction.channel.id, interaction.user.id)
         try:
-            await interaction.channel.set_permissions(
-                interaction.user,
-                manage_channels=True,
-                connect=True,
-                move_members=True,
-                reason="TempVoice channel claimed"
-            )
-            # Take the previous owner's channel permissions away
-            for target in list(interaction.channel.overwrites):
-                if target.id == previous_owner_id and isinstance(target, discord.Member):
-                    await interaction.channel.set_permissions(target, overwrite=None, reason="TempVoice channel claimed by someone else")
-        except discord.HTTPException as e:
-            log.error(f"Error updating permissions after claim: {e}")
+            await lobbies_of(interaction).claim(interaction.channel, interaction.user)
+        except LobbyError as e:
+            await interaction.followup.send(str(e), ephemeral=True)
+            return
         await interaction.followup.send(f"👑 You are now the owner of **{interaction.channel.name}**!", ephemeral=True)
 
 @app_commands.allowed_installs(guilds=True, users=False)
@@ -268,40 +355,29 @@ class TempVoiceControlView(SafeView):
 class TempVoiceCog(commands.GroupCog, name="tempvoice", description="Voice channels that are created when you need them."):
     def __init__(self, bot):
         self.bot = bot
-        self.active_temp_channels = {}
-        self.user_cooldowns: dict[int, float] = {}
+        self.lobbies = Lobbies(bot)
+        self.last_lobby: dict[tuple[int, int], float] = {}  # {(server, member): when they last got one}
 
     async def cog_load(self):
-        try:
-            voices = await self.bot.db.async_get_all_temp_voices()
-            self.active_temp_channels = {row[0]: {"guild_id": row[1], "owner_id": row[2]} for row in voices}
-            
-            # Kept in a variable because Python may otherwise drop a running task
-            self.cleanup_task = asyncio.create_task(self.cleanup_orphaned_channels())
-        except Exception as e:
-            log.error(f"Error in cog_load: {e}")
+        await self.lobbies.load()
+        # Kept in a variable because Python may otherwise drop a running task
+        self.tidy_task = asyncio.create_task(self.tidy_all())
 
-    async def cleanup_orphaned_channels(self):
+    async def cog_unload(self):
+        self.tidy_task.cancel()
+
+    async def tidy_all(self):
         await self.bot.wait_until_ready()
-        
-        log.info("Starting temporary voice channel cleanup...")
-        for channel_id, info in list(self.active_temp_channels.items()):
-            channel = self.bot.get_channel(channel_id)
-            if not channel:
-                # Already manually deleted, clean from DB
-                await self.bot.db.async_delete_temp_voice(channel_id)
-                self.active_temp_channels.pop(channel_id, None)
-                log.info(f"Cleaned up deleted channel ID {channel_id} from database.")
-                continue
-            
-            try:
-                if len(channel.members) == 0:
-                    await channel.delete(reason="Temporary voice channel cleanup on startup.")
-                    await self.bot.db.async_delete_temp_voice(channel_id)
-                    self.active_temp_channels.pop(channel_id, None)
-                    log.info(f"Deleted empty channel {channel.name} ({channel_id}) on startup.")
-            except discord.HTTPException as e:
-                log.error(f"Failed to delete channel {channel_id}: {e}")
+        for guild in self.bot.guilds:
+            await self.tidy(guild)
+
+    @commands.Cog.listener("on_guild_available")
+    async def tidy(self, guild: discord.Guild):
+        """Also when a server comes back after an outage."""
+        try:
+            await self.lobbies.tidy(guild)
+        except Exception:
+            log.exception("Could not clean up the lobbies in %s", guild.name)
 
     @app_commands.command(name="setup", description="Makes a voice channel that gives everyone who joins it their own channel.")
     @app_commands.describe(channel="The voice channel people join to get their own")
@@ -340,89 +416,32 @@ class TempVoiceCog(commands.GroupCog, name="tempvoice", description="Voice chann
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
         # 1. Leave voice channel (always handled, even if the join below is on cooldown)
-        if before.channel and before.channel.id in self.active_temp_channels and before.channel != after.channel:
-            await self.delete_if_empty(before.channel)
+        if before.channel and before.channel != after.channel and before.channel in self.lobbies:
+            await self.lobbies.remove_if_empty(before.channel)
 
         # 2. Join voice generator channel
-        if after.channel and after.channel.id in self.bot.temp_generators:
-            now = time.monotonic()
-            if now - self.user_cooldowns.get(member.id, 0.0) < 10.0:
-                return
-            self.user_cooldowns[member.id] = now
-
-            generator_channel = after.channel
-            guild = member.guild
-            
-            channel_name = f"🔊 {member.display_name}'s Lobby"[:100]
-            
-            new_channel = None
-            try:
-                new_channel = await self.create_lobby(guild, member, channel_name, generator_channel.category)
-
-                self.active_temp_channels[new_channel.id] = {"guild_id": guild.id, "owner_id": member.id}
-                await self.bot.db.async_add_temp_voice(new_channel.id, guild.id, member.id)
-
-                await member.move_to(new_channel)
-                
-                panel_embed = discord.Embed(
-                    title="🔊 Temporary Voice Lobby",
-                    description=(
-                        f"Welcome {member.mention}! You own this temporary voice channel.\n\n"
-                        "• Use the buttons below to **Lock/Unlock**, set a **User Limit**, or **Rename** your lobby.\n"
-                        "• This channel will be automatically deleted when everyone leaves."
-                    ),
-                    color=discord.Color.blurple()
-                )
-                await new_channel.send(embed=panel_embed, view=TempVoiceControlView())
-                
-            except discord.HTTPException as e:
-                log.error(f"Error creating temp voice channel: {e}")
-                if new_channel and len(new_channel.members) == 0:
-                    self.active_temp_channels.pop(new_channel.id, None)
-                    await self.bot.db.async_delete_temp_voice(new_channel.id)
-                    try:
-                        await new_channel.delete(reason="Cleanup failed temp voice channel.")
-                    except discord.HTTPException:
-                        pass
-
-    async def create_lobby(self, guild: discord.Guild, owner: discord.Member, name: str, category: discord.CategoryChannel | None) -> discord.VoiceChannel:
-        """Creates a lobby with its category's permissions, so lobbies in private categories stay private."""
-        reason = f"Temporary voice channel for {owner}"
-        access = {"view_channel": True, "manage_channels": True, "connect": True, "move_members": True}
-
-        overwrites = dict(category.overwrites) if category else {}
-        # The bot needs its own access too, or locking the lobby would lock it out
-        for target in (guild.me, owner):
-            overwrite = category.overwrites_for(target) if category else discord.PermissionOverwrite()
-            overwrite.update(**access)
-            overwrites[target] = overwrite
-        try:
-            return await guild.create_voice_channel(name=name, category=category, overwrites=overwrites, reason=reason)
-        except discord.Forbidden:
-            if not category:
-                raise
-
-        # The category uses permissions the bot doesn't hold itself; let Discord copy them instead
-        channel = await guild.create_voice_channel(name=name, category=category, reason=reason)
-        try:
-            for target in (guild.me, owner):
-                await channel.set_permissions(target, reason=reason, **access)
-        except discord.HTTPException as e:
-            log.error(f"Could not give {owner} permissions on their lobby: {e}")
-        return channel
-
-    async def delete_if_empty(self, channel: discord.VoiceChannel):
-        if len(channel.members) > 0:
+        if not after.channel or after.channel.id not in self.bot.temp_generators:
             return
-        try:
-            await channel.delete(reason="Temporary voice channel empty.")
-        except discord.NotFound:
-            pass  # Already deleted by hand
-        except discord.HTTPException as e:
-            log.error(f"Error deleting empty voice channel: {e}")
+        key = (member.guild.id, member.id)
+        if self.bot.has("voicebanned_members", *key):
+            return  # They are about to be disconnected
+        now = time.monotonic()
+        if now - self.last_lobby.get(key, -LOBBY_COOLDOWN_SECONDS) < LOBBY_COOLDOWN_SECONDS:
             return
-        self.active_temp_channels.pop(channel.id, None)
-        await self.bot.db.async_delete_temp_voice(channel.id)
+        self.last_lobby[key] = now
+        try:
+            channel = await self.lobbies.create(member, after.channel.category)
+            await channel.send(view=TempVoiceControlView(), embed=discord.Embed(
+                title="🔊 Temporary Voice Lobby",
+                description=(
+                    f"Welcome {member.mention}! You own this temporary voice channel.\n\n"
+                    "• Use the buttons below to **Lock/Unlock**, set a **User Limit**, or **Rename** your lobby.\n"
+                    "• This channel will be automatically deleted when everyone leaves."
+                ),
+                color=discord.Color.blurple()
+            ))
+        except discord.HTTPException as e:
+            log.error("Error creating a lobby in %s: %s", member.guild.name, e)
 
 async def setup(bot):
     await bot.add_cog(TempVoiceCog(bot))

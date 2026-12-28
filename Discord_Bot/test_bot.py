@@ -505,14 +505,109 @@ def test_a_lobby_owner_cannot_lock_the_bot_out():
         interaction = make_interaction()
         interaction.channel = channel
         interaction.guild.me.id = BOT
+        lobbies = tempvoice.Lobbies(MagicMock())
+        lobbies.owners = {CHANNEL: USER}
         interaction.client = MagicMock()
-        interaction.client.get_cog.return_value.active_temp_channels = {CHANNEL: {"owner_id": USER}}
+        interaction.client.get_cog.return_value.lobbies = lobbies
         select = tempvoice.TempVoiceUserSelect("kick", channel)
         select._values = [MagicMock(spec=discord.Member, id=BOT, voice=None)]
         await select.callback(interaction)
         return channel.set_permissions.called
 
     assert asyncio.run(kick_the_bot()) is False
+
+
+GENERATOR, LOBBY = 70, 71
+
+def make_lobby(guild, *people):
+    """A voice channel that people can be in and that can be deleted."""
+    lobby = MagicMock(spec=discord.VoiceChannel, id=LOBBY, voice_states={user_id: Obj() for user_id in people}, overwrites={}, guild=guild)
+    guild.create_voice_channel = AsyncMock(return_value=lobby)
+    return lobby
+
+async def join_generator(bot, member):
+    generator = make_channel(GENERATOR)
+    generator.category = None
+    member.voice, member.move_to = Obj(channel=generator, mute=False), AsyncMock()
+    await bot.set_temp_generator(GUILD, GENERATOR, True)
+    await happens(bot, "on_voice_state_update", member, Obj(channel=None, mute=False), member.voice)
+
+def test_a_lobby_from_joining_to_claiming_to_leaving(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            guild = make_guild()
+            lobby, owner, friend = make_lobby(guild), make_member(guild), make_member(guild, 4)
+            await join_generator(bot, owner)
+            assert owner.move_to.call_args.args[0] is lobby and lobby.send.called
+            panel = bot.extensions["cogs.tempvoice"].TempVoiceControlView()
+
+            async def claim(member):
+                interaction = make_interaction(bot)
+                interaction.user, interaction.channel = member, lobby
+                await panel.btn_claim.callback(interaction)
+                return interaction.followup.send.call_args.args[0]
+
+            lobby.voice_states = {USER: Obj(), 4: Obj()}
+            replies = [await claim(friend)]
+            lobby.voice_states = {4: Obj()}
+            await happens(bot, "on_voice_state_update", owner, Obj(channel=lobby), Obj(channel=None))
+            assert not lobby.delete.called
+            replies += [await claim(make_member(guild, 5)), await claim(friend), await claim(friend)]
+            assert await bot.db.async_get_all_temp_voices() == [(LOBBY, GUILD, 4)]
+            lobby.voice_states = {}
+            await happens(bot, "on_voice_state_update", friend, Obj(channel=lobby), Obj(channel=None))
+            assert lobby.delete.called and await bot.db.async_get_all_temp_voices() == []
+            return replies
+
+    replies = asyncio.run(run())
+    assert ["still inside" in replies[0], "must be connected" in replies[1], "now the owner" in replies[2], "already own" in replies[3]] == [True] * 4
+
+def test_someone_who_is_banned_from_voice_gets_no_lobby(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            member = make_member(make_guild())
+            make_lobby(member.guild)
+            await bot.add_to("voicebanned_members", GUILD, USER)
+            await join_generator(bot, member)
+            return member.guild.create_voice_channel.called
+
+    assert asyncio.run(run()) is False
+
+def test_a_lobby_nobody_could_be_moved_to_is_removed_even_if_that_fails_at_first(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            guild = make_guild()
+            lobby = make_lobby(guild)
+            guild.get_channel = {LOBBY: lobby}.get
+            lobbies = bot.get_cog("tempvoice").lobbies
+            member = make_member(guild)
+            member.move_to = AsyncMock(side_effect=discord_error())
+            lobby.delete.side_effect = discord_error(discord.DiscordServerError, 503)
+            with pytest.raises(discord.HTTPException):
+                await lobbies.create(member, None)
+            assert lobby in lobbies
+            lobby.delete.side_effect = None
+            await lobbies.tidy(guild)
+            return lobby in lobbies, await bot.db.async_get_all_temp_voices()
+
+    assert asyncio.run(run()) == (False, [])
+
+def test_an_outage_does_not_make_the_bot_forget_its_lobbies(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.db.async_add_temp_voice(LOBBY, GUILD, USER)
+            await bot.db.async_add_temp_voice(72, GUILD, USER)
+        async with running_bot(tmp_path) as bot:
+            guild, seen = make_guild(), []
+            guild.unavailable = True
+            for available in (False, True):
+                if available:
+                    guild.unavailable, guild.get_channel = False, {LOBBY: make_lobby(guild, USER)}.get  # 72 was deleted by hand
+                await happens(bot, "on_guild_available", guild)
+                seen.append(sorted(row[0] for row in await bot.db.async_get_all_temp_voices()))
+            return seen
+
+    assert asyncio.run(run()) == [[LOBBY, 72], [LOBBY]]
 
 
 # --- The checkpoint: every message gets at most one punishment ---
