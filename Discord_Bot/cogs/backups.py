@@ -5,9 +5,10 @@ log = logging.getLogger("bot.backups")
 
 HOURS_BETWEEN = 24
 KEEP = 7
+LIVE_FEATURES = ("cogs.squads", "cogs.tournament", "cogs.polls")
 
 class BackupsCog(commands.Cog):
-    """Saves a daily copy of the database in the backups folder and keeps the latest ones."""
+    """Saves a daily copy of the database in the backups folder and keeps the latest ones. Also clears out old squads, tournaments and polls."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -27,6 +28,13 @@ class BackupsCog(commands.Cog):
                 log.info("Saved database backup %s", name)
         except Exception:
             log.exception("Could not back up the database; trying again in an hour")
+
+        for feature in LIVE_FEATURES:
+            try:
+                if extension := self.bot.extensions.get(feature):
+                    await extension.live.forget_old(self.bot.db)
+            except Exception:
+                log.exception("Could not clear out old messages of %s", feature)
 
     @backup_loop.before_loop
     async def before_backup_loop(self):

@@ -321,7 +321,7 @@ def test_invites_edited_into_a_message_are_deleted(before, after, deleted):
 # --- Tournaments ---
 
 def cup(count, choice="mix3", team_size=5, started=True) -> dict:
-    state = tournament.new_tournament("Cup", {str(i): f"Player {i}" for i in range(1, count + 1)}, team_size, choice)
+    state = tournament.new_tournament("Cup", USER, {str(i): f"Player {i}" for i in range(1, count + 1)}, team_size, choice)
     if started:
         act(state, "start")
     return state
@@ -425,7 +425,7 @@ def test_people_can_come_and_go_during_a_mixup():
         assert all(state["match"]["teams"])
     act(state, "leave", user_id=5)
     assert state["match"] is None and state["champion"] is None  # One player left, so it waits
-    tournament.build_embed(state, 1)
+    tournament.build_embed(state)
     act(state, "join", user_id=5)
     assert state["match"]
 
@@ -433,16 +433,16 @@ def test_when_a_tied_leader_leaves_the_other_one_wins():
     state = cup(4)
     state["history"] = [{"teams": [["1", "2"], ["3", "4"]], "bench": [], "winner": 0}] * 3
     tournament.settle(state)
-    assert "Tiebreaker" in tournament.build_embed(state, 1).description
+    assert "Tiebreaker" in tournament.build_embed(state).description
     act(state, "leave", user_id=2)
     assert state["champion"] == "1" and state["match"] is None
 
 @pytest.mark.parametrize("choice", tournament.FORMATS)
 @pytest.mark.parametrize("players, team_size", ((1, 5), (2, 1), (32, 1), (100, 5), (100, 10)))
 def test_tournaments_always_fit_in_a_discord_message(players, team_size, choice):
-    state = tournament.new_tournament("T" * 100, {str(i): "*" * 32 for i in range(players)}, team_size, choice)
+    state = tournament.new_tournament("T" * 100, 10 ** 19, {str(i): "*" * 32 for i in range(players)}, team_size, choice)
     for step in range(200):
-        embed = tournament.build_embed(state, 10 ** 19)
+        embed = tournament.build_embed(state)
         assert len(embed) <= 6000 and len(embed.title) <= 256 and len(embed.description) <= 4096
         assert all(0 < len(field.value) <= 1024 for field in embed.fields)
         rows = [item.item.row for item in tournament.build_view(10 ** 6, state).children]
@@ -465,17 +465,17 @@ def test_tournaments_always_fit_in_a_discord_message(players, team_size, choice)
 
 def test_a_tournament_from_the_old_version_can_still_be_finished():
     old = {
-        "title": "Cup", "team_size": 1, "shuffle": True, "signups": None, "players": ["Ann", "Bob", "Cat"],
+        "title": "Cup", "host": USER, "team_size": 1, "shuffle": True, "signups": None, "players": ["Ann", "Bob", "Cat"],
         "teams": [["Ann"], ["Bob"], ["Cat"]], "results": [], "selected": None, "cancelled": False
     }
     act(old, "win", "0-1-0")
     act(old, "win", "1-0-1")  # The final is still a single match
-    assert "Bob wins" in tournament.build_embed(old, 1).description
+    assert "Bob wins" in tournament.build_embed(old).description
     tournament.build_view(1, old)
 
     signing_up = {**old, "signups": {"1": "Ann"}, "teams": None, "results": [], "team_size": 7}
     act(signing_up, "join", user_id=2, name="Bob")
-    tournament.build_embed(signing_up, 1), tournament.build_view(1, signing_up)
+    tournament.build_embed(signing_up), tournament.build_view(1, signing_up)
     act(signing_up, "start")
     assert len(signing_up["teams"]) == 2
 
@@ -1478,10 +1478,8 @@ def test_a_whole_tournament_where_the_bot_is_not_a_member(tmp_path):
             blue = squad.followup.send.call_args.kwargs["embed"].fields[0].value
             assert blue.count("•") == 6
 
-            row = await bot.db.async_get_tournament(1)
-            module = bot.extensions["cogs.tournament"]
-            state = json.loads(row[1])
-            screen.embed, screen.view = module.build_embed(state, USER), module.build_view(1, state)
+            live = bot.extensions["cogs.tournament"].live
+            screen.show(**live.draw(1, await live.load(bot.db, 1)))
             moved = await screen.click("Move Down")
             moved.delete_original_response.assert_awaited_once()
             for _ in range(100):
@@ -1593,13 +1591,13 @@ class PollScreen:
         return json.dumps(self.view.to_components(), ensure_ascii=False)
 
     async def state(self, poll_id=1):
-        return json.loads(await self.bot.db.async_get_card_poll(poll_id))
+        return await self.bot.extensions["cogs.polls"].live.load(self.bot.db, poll_id)
 
     async def run_out(self):
         """Makes the poll's time be up."""
         state = await self.state()
         state["end"] = int(time.time()) - 5
-        await self.bot.db.async_save_card_poll(1, json.dumps(state))
+        await self.bot.extensions["cogs.polls"].live.save(self.bot.db, 1, state)
         await self.bot.db._write("UPDATE card_polls SET end_time = ?", (state["end"],))
 
 def with_poll(tmp_path, play, *options, **extras):
@@ -1683,7 +1681,7 @@ def test_voters_can_be_looked_up_only_in_a_public_poll(tmp_path):
         await screen.press("vote", 0, 10)
         assert "See Votes" not in screen.labels() and "<@10>" not in screen.text()
         interaction = screen.person()
-        await polls.handle_press(interaction, 1, "names", "")
+        await polls.live.press(interaction, 1, "names")
         interaction.followup.send.assert_not_called()
     for name, play, extras in (("a", public, {"public": True}), ("b", private, {})):
         (tmp_path / name).mkdir()
@@ -1712,7 +1710,7 @@ def test_friends_can_add_one_choice_each_and_the_maker_can_remove_it(tmp_path):
 def test_choices_are_fixed_unless_the_maker_allows_adding(tmp_path):
     async def play(screen):
         assert "Add a Choice" not in screen.labels()
-        with pytest.raises(polls.PollError):
+        with pytest.raises(polls.ActionError):
             polls.add_choice(await screen.state(), 10, "Golf")
     with_poll(tmp_path, play)
 
@@ -1851,11 +1849,57 @@ def test_polls_from_the_old_version_still_take_votes(tmp_path):
             assert "**1** (100%)" in interaction.message.edit.call_args.kwargs["embed"].description
     asyncio.run(play())
 
+def test_old_messages_are_forgotten_but_open_polls_never_are(tmp_path, monkeypatch):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            await open_screen(bot)
+            await open_tournament(bot)
+            forever, ended = PollScreen(bot), PollScreen(bot)
+            await forever.make(length=0)
+            await ended.make()
+            await ended.press("end")
+            backups = bot.get_cog("BackupsCog")
+            bot.db.async_backup = AsyncMock(return_value=None)
+            day, left = 86400, []
+            for days in (0.4, 0.6, 29, 31):
+                with monkeypatch.context() as patch:
+                    later = time.time() + days * day
+                    patch.setattr(time, "time", lambda: later)
+                    await backups.backup_loop.coro(backups)
+                left.append([len(await bot.db._fetch(f"SELECT 1 FROM {table}")) for table in ("squads", "tournaments", "card_polls")])
+            return left
+
+    assert asyncio.run(play()) == [[1, 1, 2], [0, 1, 2], [0, 1, 2], [0, 0, 1]]
+
+def test_messages_from_before_the_shared_base_keep_working(tmp_path):
+    async def play():
+        async with running_bot(tmp_path) as bot:
+            await open_tournament(bot, "Cup")
+            await PollScreen(bot).make()
+            old = await PollScreen(bot).make()
+            await old.press("end")
+            # Back to how the older version saved them
+            await bot.db._write("UPDATE tournaments SET state_json = json_remove(state_json, '$.host')")
+            await bot.db._write("UPDATE card_polls SET state_json = json_remove(state_json, '$.ended_at')")
+            await bot.db._write("ALTER TABLE card_polls DROP COLUMN closes_at")
+        async with running_bot(tmp_path) as bot:
+            live = bot.extensions["cogs.tournament"].live
+            screen = Screen(bot)
+            screen.show(**live.draw(1, await live.load(bot.db, 1)))
+            assert "Only the tournament host" in told(await screen.click("Cancel", 10))
+            await screen.click("Cancel")
+            assert "cancelled" in screen.embed.description
+            now = time.time()
+            closes = [row[0] for row in await bot.db._fetch("SELECT closes_at FROM card_polls ORDER BY poll_id")]
+            assert abs(closes[0] - now - 86400) < 60 and abs(closes[1] - now) < 60
+            assert await PollScreen(bot).state(1) and await PollScreen(bot).state(2)
+    asyncio.run(play())
+
 def test_deleting_a_poll_message_forgets_the_poll(tmp_path):
     async def play(screen):
         assert 555 in screen.bot.tracked_messages
         await screen.bot.load_data()
         assert 555 in screen.bot.tracked_messages
         await screen.bot.db.async_forget_messages({555})
-        assert await screen.bot.db.async_get_card_poll(1) is None
+        assert await screen.state() is None
     with_poll(tmp_path, play)

@@ -1,22 +1,15 @@
-import asyncio
-import json
-import logging
 import random
-import time
-import weakref
 from collections import Counter
 from itertools import combinations
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.squads import MAX_PLAYERS, NAME_LENGTH, SIEGE_TEAM_SIZE, gather_players, guest_key, is_guest, repost
-from cogs.utils import SafeModal, clean_name, explain_error, number_repeats, respond, split_names
-
-log = logging.getLogger("bot.tournament")
+from cogs.live import ActionError, LiveMessage
+from cogs.squads import MAX_PLAYERS, NAME_LENGTH, SIEGE_TEAM_SIZE, gather_players, guest_key, is_guest
+from cogs.utils import SafeModal, clean_name, number_repeats, split_names
 
 MAX_TEAMS = 32
 TEAM_SIZES = (1, 2, 3, 4, 5, 6, 8, 10)
-KEEP_SECONDS = 30 * 86400
 SCOREBOARD_LINES = 12
 
 BYE = -1
@@ -103,7 +96,7 @@ class Bracket:
 
 # --- State ---
 # A tournament's state is a small dict saved as JSON:
-#   title, mode ("mixup" or "knockout"), team_size, signups ({key: name}), cancelled, rematch (Play Again was used)
+#   title, host (user ID), mode ("mixup" or "knockout"), team_size, signups ({key: name}), cancelled, rematch (Play Again was used)
 #   A player's key is their user ID, or "name:<name>" if the host typed them in.
 # Mix-Up:
 #   target (points to win), started, match ({teams: two lists of keys, bench: keys}, or None if nobody can play),
@@ -113,12 +106,9 @@ class Bracket:
 #   results ([round, match, side] for every win), selected ([round, match] or None)
 # Tournaments from before Mix-Up existed have no mode, final_wins or keys, and signups can be None.
 
-class ActionError(Exception):
-    """A message to show the user instead of applying their action."""
-
-def new_tournament(title: str, signups: dict[str, str], team_size: int = SIEGE_TEAM_SIZE, choice: str = "mix3") -> dict:
+def new_tournament(title: str, host_id: int, signups: dict[str, str], team_size: int = SIEGE_TEAM_SIZE, choice: str = "mix3") -> dict:
     return {
-        "title": title, "team_size": team_size, "signups": signups, "cancelled": False, "rematch": False,
+        "title": title, "host": host_id, "team_size": team_size, "signups": signups, "cancelled": False, "rematch": False,
         "target": 3, "started": False, "match": None, "history": [], "champion": None,
         "final_wins": 2, "players": [], "keys": {}, "teams": None, "shuffle": True, "results": [], "selected": None,
         **FORMATS[choice][3]
@@ -315,7 +305,7 @@ def scoreboard(state: dict, names: dict[str, str]) -> str:
         lines.append(f"…and {len(ranking) - SCOREBOARD_LINES} more")
     return "\n".join(lines)
 
-def build_embed(state: dict, host_id: int) -> discord.Embed:
+def build_embed(state: dict) -> discord.Embed:
     if state["cancelled"]:
         return discord.Embed(
             title=f"🏆 {state['title']}",
@@ -325,16 +315,16 @@ def build_embed(state: dict, host_id: int) -> discord.Embed:
     draw = draw_signups if not has_started(state) else draw_mixup if is_mixup(state) else draw_knockout
     # Shorten names only as much as Discord's limits require
     for limit in (NAME_LENGTH, 24, 16, 10):
-        embed = draw(state, host_id, limit)
+        embed = draw(state, limit)
         if len(embed) <= 6000 and len(embed.description) <= 4096 and all(len(field.value) <= 1024 for field in embed.fields):
             break
     return embed
 
-def draw_signups(state: dict, host_id: int, name_limit: int) -> discord.Embed:
+def draw_signups(state: dict, name_limit: int) -> discord.Embed:
     listing = "\n".join(f"• {discord.utils.escape_markdown(name)}" for name in shown_names(state, name_limit).values())
     embed = discord.Embed(
         title=f"🏆 {state['title']}",
-        description=f"Hosted by <@{host_id}>\nPress **Join** to play.\n\n{FORMATS[current_format(state)][2]}",
+        description=f"Hosted by <@{state['host']}>\nPress **Join** to play.\n\n{FORMATS[current_format(state)][2]}",
         color=discord.Color.blurple()
     )
     if len(listing) > 1024:
@@ -344,7 +334,7 @@ def draw_signups(state: dict, host_id: int, name_limit: int) -> discord.Embed:
     embed.set_footer(text=f"Up to {size}v{size}. The host presses Start when everyone is in.")
     return embed
 
-def draw_mixup(state: dict, host_id: int, name_limit: int) -> discord.Embed:
+def draw_mixup(state: dict, name_limit: int) -> discord.Embed:
     names = shown_names(state, name_limit)
     number = len(state["history"]) + 1
 
@@ -362,7 +352,7 @@ def draw_mixup(state: dict, host_id: int, name_limit: int) -> discord.Embed:
         return embed
 
     embed = discord.Embed(title=f"🏆 {state['title']}: Match {number}", color=discord.Color.blue())
-    lines = [f"Hosted by <@{host_id}>. First to **{state['target']}** points wins."]
+    lines = [f"Hosted by <@{state['host']}>. First to **{state['target']}** points wins."]
     if state["history"]:
         emoji, side = SIDES[state["history"][-1]["winner"]]
         lines.append(f"Last match: {emoji} {side} won.")
@@ -386,11 +376,11 @@ def draw_mixup(state: dict, host_id: int, name_limit: int) -> discord.Embed:
     embed.set_footer(text="Everyone on the winning team gets a point. Then the teams change.")
     return embed
 
-def draw_knockout(state: dict, host_id: int, name_limit: int) -> discord.Embed:
+def draw_knockout(state: dict, name_limit: int) -> discord.Embed:
     bracket = bracket_of(state)
     current = current_match(state, bracket)
     embed = discord.Embed(title=f"🏆 {state['title']}", color=discord.Color.blue())
-    header = f"Hosted by <@{host_id}>"
+    header = f"Hosted by <@{state['host']}>"
     if bracket.champion is not None:
         embed.color = discord.Color.gold()
         header = f"# 👑 {discord.utils.escape_markdown(team_name(state, bracket.champion))} wins!"
@@ -414,7 +404,7 @@ def build_view(tournament_id: int, state: dict) -> discord.ui.View:
     style = discord.ButtonStyle
 
     def button(action, label, emoji, row, color=style.secondary, arg=""):
-        view.add_item(TournamentButton(tournament_id, action, arg, label=label, style=color, emoji=emoji, row=row))
+        view.add_item(live.Button(tournament_id, action, arg, label=label, style=color, emoji=emoji, row=row))
 
     if state["cancelled"]:
         button("resume", "Resume", "↩️", 0, style.success)
@@ -571,82 +561,59 @@ def play_knockout(state: dict, action: str, arg: str):
         state["teams"] = make_teams(state["players"], state["team_size"], True)
         state["selected"] = None
 
-# One lock per tournament, so simultaneous clicks are applied one after another
-_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+class TournamentMessage(LiveMessage):
+    table = "tournaments"
+    prefix = "tourney"
+    keep_seconds = 30 * 86400
+    forms = {"edit"}
 
-def lock_for(tournament_id: int) -> asyncio.Lock:
-    lock = _locks.get(tournament_id)
-    if lock is None:
-        lock = _locks[tournament_id] = asyncio.Lock()
-    return lock
+    def refusal(self, interaction, state, action):
+        if action in PUBLIC_ACTIONS or interaction.user.id == state["host"] or interaction.client.is_allowed(interaction):
+            return None
+        return "❌ Only the tournament host or server staff can do that."
 
-async def load(interaction: discord.Interaction, tournament_id: int, action: str) -> tuple[int, dict] | None:
-    """The host's ID and the state, or None after telling the user why they can't do this."""
-    row = await interaction.client.db.async_get_tournament(tournament_id)
-    if row is None:
-        await respond(interaction, "❌ This tournament has expired. Start a new one with `/tournament`.")
-        return None
-    if action not in PUBLIC_ACTIONS and interaction.user.id != row[0] and not interaction.client.is_allowed(interaction):
-        await respond(interaction, "❌ Only the tournament host or server staff can do that.")
-        return None
-    return row[0], json.loads(row[1])
+    def form(self, message_id, state, action, user_id):
+        return PlayersModal(message_id, state)
 
-async def save_and_show(interaction: discord.Interaction, tournament_id: int, host_id: int, state: dict):
-    await interaction.client.db.async_save_tournament(tournament_id, json.dumps(state), int(time.time()))
-    await interaction.edit_original_response(embed=build_embed(state, host_id), view=build_view(tournament_id, state))
+    def draw(self, message_id, state):
+        return {"embed": build_embed(state), "view": build_view(message_id, state)}
 
-async def post(interaction: discord.Interaction, host_id: int, state: dict):
-    """Saves a new tournament and posts its Join screen."""
-    db, now = interaction.client.db, int(time.time())
-    await db.async_prune_tournaments(now - KEEP_SECONDS)
-    tournament_id = await db.async_create_tournament(interaction.guild_id, host_id, json.dumps(state), now)
-    try:
-        await interaction.followup.send(embed=build_embed(state, host_id), view=build_view(tournament_id, state))
-    except discord.HTTPException:
-        await db.async_delete_tournament(tournament_id)
-        raise
+    async def gone(self, interaction):
+        raise ActionError("❌ This tournament has expired. Start a new one with `/tournament`.")
 
-async def play_again(interaction: discord.Interaction, tournament_id: int, host_id: int, state: dict):
-    """Opens a new Join screen with the same people, and leaves the result where it is."""
-    if state.get("rematch"):
-        return
-    signups = state["signups"] or {guest_key(name): name for name in state["players"]}
-    await post(interaction, host_id, new_tournament(state["title"], signups, state["team_size"], current_format(state)))
-    state["rematch"] = True
-    await save_and_show(interaction, tournament_id, host_id, state)
+    async def post_new(self, interaction: discord.Interaction, state: dict):
+        await self.post(interaction, state, guild_id=interaction.guild_id, host_id=state["host"])
 
-async def handle_action(interaction: discord.Interaction, tournament_id: int, action: str, arg: str = ""):
-    if action == "edit":
-        # Discord only accepts a form as the first reply, so this can't be deferred
-        if loaded := await load(interaction, tournament_id, action):
-            await interaction.response.send_modal(PlayersModal(tournament_id, loaded[1]))
-        return
-
-    await interaction.response.defer()
-    async with lock_for(tournament_id):
-        loaded = await load(interaction, tournament_id, action)
-        if loaded is None:
-            return
-        host_id, state = loaded
+    async def act(self, interaction, message_id, state, action, arg):
         if action == "teams":
             if state["teams"]:
                 embed = discord.Embed(title="👥 Teams", description="\n".join(roster_lines(state))[:4096], color=discord.Color.blue())
                 await interaction.followup.send(embed=embed, ephemeral=True)
         elif action == "move":
-            await repost(interaction, build_embed(state, host_id), build_view(tournament_id, state))
+            await self.move_down(interaction, message_id, state)
         elif action == "again":
-            await play_again(interaction, tournament_id, host_id, state)
+            await self.play_again(interaction, message_id, state)
         elif action == "siege":
             squads = interaction.client.get_cog("SquadsCog")
             if squads and has_started(state) and (playing := teams_playing(state)):
                 await squads.open_match(interaction, *playing)
         else:
-            try:
+            if action == "edit":
+                edit_players(state, *arg)
+            else:
                 apply_action(state, action, arg, interaction.user)
-            except ActionError as e:
-                await interaction.followup.send(str(e), ephemeral=True)
-                return
-            await save_and_show(interaction, tournament_id, host_id, state)
+            await self.update(interaction, message_id, state)
+
+    async def play_again(self, interaction: discord.Interaction, message_id: int, state: dict):
+        """Opens a new Join screen with the same people, and leaves the result where it is."""
+        if state.get("rematch"):
+            return
+        signups = state["signups"] or {guest_key(name): name for name in state["players"]}
+        await self.post_new(interaction, new_tournament(state["title"], state["host"], signups, state["team_size"], current_format(state)))
+        state["rematch"] = True
+        await self.update(interaction, message_id, state)
+
+live = TournamentMessage()
 
 def edit_players(state: dict, typed: list[str], removed: list[str]):
     """Takes out the picked players, and makes the typed-in ones match the list."""
@@ -681,46 +648,11 @@ class PlayersModal(SafeModal, title="Edit players"):
             self.add_item(discord.ui.Label(text="Take out", description="For someone who left without pressing Leave.", component=self.removed))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        async with lock_for(self.tournament_id):
-            loaded = await load(interaction, self.tournament_id, "edit")
-            if loaded is None:
-                return
-            host_id, state = loaded
-            try:
-                names = [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)]
-                edit_players(state, names, self.removed.values if self.removed else [])
-            except ActionError as e:
-                await interaction.followup.send(str(e), ephemeral=True)
-                return
-            await save_and_show(interaction, self.tournament_id, host_id, state)
+        names = [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)]
+        await live.run(interaction, self.tournament_id, "edit", (names, self.removed.values if self.removed else []))
 
-# --- Persistent controls ---
-# Everything needed is in the custom_id and the database, so these keep working after a restart.
-
-async def run_action(interaction: discord.Interaction, tournament_id: int, action: str, arg: str):
-    try:
-        await handle_action(interaction, tournament_id, action, arg)
-    except Exception as e:
-        log.exception("Error with tournament action %s", action)
-        await respond(interaction, explain_error(e))
-
-class TournamentButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tourney:(?P<id>\d+):(?P<action>[a-z]+):(?P<arg>[\d-]*)"):
-    def __init__(self, tournament_id: int, action: str, arg: str = "", *, label: str = None, style=discord.ButtonStyle.secondary, emoji=None, row: int = None):
-        super().__init__(discord.ui.Button(
-            label=label[:80] if label else action.title(), style=style, emoji=emoji, row=row,
-            custom_id=f"tourney:{tournament_id}:{action}:{arg}"
-        ))
-        self.tournament_id = tournament_id
-        self.action = action
-        self.arg = arg
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["id"]), match["action"], match["arg"])
-
-    async def callback(self, interaction: discord.Interaction):
-        await run_action(interaction, self.tournament_id, self.action, self.arg)
+# --- Menus ---
+# Like the buttons, these keep working after a restart.
 
 class TournamentSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"tourneypick:(?P<id>\d+)"):
     """Which knockout match the winner buttons are for."""
@@ -735,7 +667,7 @@ class TournamentSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"tou
         return cls(int(match["id"]), item.options)
 
     async def callback(self, interaction: discord.Interaction):
-        await run_action(interaction, self.tournament_id, "select", interaction.data["values"][0])
+        await live.press(interaction, self.tournament_id, "select", interaction.data["values"][0])
 
 class TournamentSetup(discord.ui.DynamicItem[discord.ui.Select], template=r"tourneyset:(?P<id>\d+):(?P<setting>format|size)"):
     """The menus on the Join screen."""
@@ -749,7 +681,7 @@ class TournamentSetup(discord.ui.DynamicItem[discord.ui.Select], template=r"tour
         return cls(int(match["id"]), match["setting"], item.options)
 
     async def callback(self, interaction: discord.Interaction):
-        await run_action(interaction, self.tournament_id, self.setting, interaction.data["values"][0])
+        await live.press(interaction, self.tournament_id, self.setting, interaction.data["values"][0])
 
 # --- Command ---
 
@@ -779,7 +711,8 @@ class TournamentCog(commands.Cog):
             user = interaction.user
             signups = {str(user.id): clean_name(user.display_name, NAME_LENGTH) or str(user.id)}
         await interaction.response.defer()
-        await post(interaction, interaction.user.id, new_tournament(name, signups))
+        await live.post_new(interaction, new_tournament(name, interaction.user.id, signups))
 
 async def setup(bot):
+    bot.add_dynamic_items(live.Button, TournamentSelect, TournamentSetup)
     await bot.add_cog(TournamentCog(bot))

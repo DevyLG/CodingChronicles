@@ -17,7 +17,7 @@
 - **JSON Persistence**: If external JSON files (like `siege_data.json`) are modified, writes must be atomic using `tempfile.NamedTemporaryFile` + `os.replace()` protected by an `asyncio.Lock()`. The feature that uses the file loads and saves it, and never saves over a file it could not read.
 
 ## 3. Slash Commands & Permissions (`cogs/`)
-- **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Do not put `utils.py` logic into a Cog class.
+- **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Shared code without one (`utils.py`, `logs.py`, `live.py`, `players.py`) is listed in `NOT_FEATURES` in `main.py`. Do not put `utils.py` logic into a Cog class.
 - **One Checkpoint**: `cogs/checkpoint.py` passes every message, edit and new member to the features in a fixed order, and stops at the first one that deals with it. Never add your own `on_message`, `on_raw_message_edit` or `on_member_join` listener to delete, punish or greet: write a method that returns whether it dealt with it, and add it to the lists at the top of that file. Listeners that only watch, like the audit log and raid counting, are fine.
 - **Mutes**: All of it lives in `cogs/mutes.py`. Other features use its `mute()` and `unmute()`, which do every step (timeout, voice, timer) and say what worked, and `bot.is_muted()`.
 - **Context Decorators**: Every `@app_commands.command` MUST explicitly declare install and context scopes:
@@ -37,7 +37,8 @@
   3. `interaction.user.id == interaction.guild.owner_id or role < interaction.user.top_role`
 
 ## 4. UI Views, Modals & Background Tasks
-- **Persistent Views**: Any `discord.ui.View` meant to survive bot restarts must set `super().__init__(timeout=None)`, define explicit `custom_id` strings on all buttons, and be registered in `MyBot.register_persistent_views()` in `main.py`. Never change the `custom_id` of an existing button, or old messages stop working.
+- **Persistent Views**: Any `discord.ui.View` meant to survive bot restarts must set `super().__init__(timeout=None)`, define explicit `custom_id` strings on all buttons, and be registered in `MyBot.register_persistent_views()` in `main.py`. A `DynamicItem` is registered with `bot.add_dynamic_items(...)` in the `setup()` of its own file. Never change the `custom_id` of an existing button, or old messages stop working.
+- **Messages Many People Press**: Squads, tournaments and polls are all a `LiveMessage` from `cogs/live.py`, which handles clicks in turn, saving, redrawing, restarts and forgetting old ones. For a new one, subclass it, add its table to `LIVE_TABLES` in `db_manager.py` and its file to `LIVE_FEATURES` in `cogs/backups.py`. Raise `ActionError` to tell someone why an action isn't possible.
 - **Poll Bars**: The images in `poll_bars/` are the pieces of the colored bars in `/poll`. The bot uploads missing ones as its own emojis at startup. The names are explained in `cogs/polls.py`. To change an image, give it a new name, because the bot never replaces one it already uploaded.
 - **Interaction Timeouts**: If a command or button callback performs database writes, file I/O, or multiple API calls, call `await interaction.response.defer(ephemeral=True)` first and reply via `await interaction.followup.send(...)`.
 - **Mention Safety**: Whenever sending user-supplied text to a channel, explicitly restrict pings using `discord.AllowedMentions(everyone=False, roles=False)` unless explicitly authorized.

@@ -19,7 +19,7 @@ log = logging.getLogger("bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Shared code in the cogs folder that isn't a feature by itself
-NOT_FEATURES = {'utils.py', 'logs.py'}
+NOT_FEATURES = {'utils.py', 'logs.py', 'live.py'}
 COGS_DIR = os.path.join(BASE_DIR, "cogs")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -155,11 +155,7 @@ class MyBot(commands.Bot):
             from cogs.tempvoice import TempVoiceControlView
             self.add_view(TempVoiceControlView())
 
-        async def tournaments():
-            from cogs.tournament import TournamentButton, TournamentSelect, TournamentSetup
-            self.add_dynamic_items(TournamentButton, TournamentSelect, TournamentSetup)
-
-        for register in (giveaways, role_menus, polls, tickets, siege_roulette, temp_voice, tournaments):
+        for register in (giveaways, role_menus, polls, tickets, siege_roulette, temp_voice):
             try:
                 await register()
             except Exception:

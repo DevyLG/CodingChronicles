@@ -1,14 +1,13 @@
 import asyncio
-import json
 import logging
 import os
 import random
 import time
-import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from cogs.utils import SafeModal, SafeView, explain_error, respond, truncate
+from cogs.live import ActionError, LiveMessage
+from cogs.utils import SafeModal, SafeView, respond, truncate
 
 log = logging.getLogger("bot.polls")
 
@@ -19,25 +18,22 @@ LENGTHS = {"1 hour": 3600, "24 hours": DEFAULT_LENGTH, "3 days": 3 * 86400, "1 w
 GIVE_UP_ON_ENDING = 86400
 NO_PINGS = discord.AllowedMentions.none()
 
-class PollError(Exception):
-    """Something the person has to be told, in words they can read."""
-
 # --- Rules ---
 # A poll is a dict that is saved as JSON:
 # question, maker (user ID), end (Unix time or None), multi, public, adding (the extras), ended,
-# picked (the choice drawn after a tie, or None), adders (user IDs who added a choice), next_id,
+# ended_at (Unix time, once it has ended), picked (the choice drawn after a tie, or None), adders (user IDs who added a choice), next_id,
 # choices: [{id, text, added (whether someone added it later), votes: [user IDs]}]
 
 def clean_choices(texts: list[str]) -> list[str]:
-    """Tidies choices and drops repeats. Raises PollError if they can't be used."""
+    """Tidies choices and drops repeats. Raises ActionError if they can't be used."""
     choices = {}
     for text in (" ".join(text.split()) for text in texts):
         if len(text) > CHOICE_LENGTH:
-            raise PollError(f"❌ Keep each choice under {CHOICE_LENGTH} characters. This one is too long: {truncate(text, 100)}")
+            raise ActionError(f"❌ Keep each choice under {CHOICE_LENGTH} characters. This one is too long: {truncate(text, 100)}")
         if text:
             choices.setdefault(text.casefold(), text)
     if not MIN_CHOICES <= len(choices) <= MAX_CHOICES:
-        raise PollError(f"❌ A poll needs {MIN_CHOICES} to {MAX_CHOICES} different choices.")
+        raise ActionError(f"❌ A poll needs {MIN_CHOICES} to {MAX_CHOICES} different choices.")
     return list(choices.values())
 
 def split_typed(text: str) -> list[str]:
@@ -60,7 +56,7 @@ def find_choice(state: dict, choice_id: int) -> dict:
     for choice in state["choices"]:
         if choice["id"] == choice_id:
             return choice
-    raise PollError("❌ That choice was removed.")
+    raise ActionError("❌ That choice was removed.")
 
 def voter_count(state: dict) -> int:
     return len({user_id for choice in state["choices"] for user_id in choice["votes"]})
@@ -80,6 +76,9 @@ def winner(state: dict) -> dict | None:
 def is_over(state: dict) -> bool:
     return state["ended"] or (state["end"] is not None and state["end"] <= time.time())
 
+def finish(state: dict):
+    state.update(ended=True, ended_at=int(time.time()))
+
 def vote(state: dict, user_id: int, choice_id: int) -> str:
     """Votes, moves a vote, or takes it back. Returns what to tell the voter."""
     chosen = find_choice(state, choice_id)
@@ -98,20 +97,20 @@ def add_choice(state: dict, user_id: int, text: str):
     check_can_add(state, user_id)
     text = " ".join(text.split())
     if not text:
-        raise PollError("❌ Type a choice first.")
+        raise ActionError("❌ Type a choice first.")
     if text.casefold() in (choice["text"].casefold() for choice in state["choices"]):
-        raise PollError(f"❌ **{text}** is already in the poll.")
+        raise ActionError(f"❌ **{text}** is already in the poll.")
     state["choices"].append({"id": state["next_id"], "text": text, "added": True, "votes": []})
     state["next_id"] += 1  # Never reused, so an old button can't vote for something else
     state["adders"].append(user_id)
 
 def check_can_add(state: dict, user_id: int):
     if not state["adding"]:
-        raise PollError("❌ This poll's choices are fixed.")
+        raise ActionError("❌ This poll's choices are fixed.")
     if user_id in state["adders"]:
-        raise PollError("❌ You already added a choice. It's one per person.")
+        raise ActionError("❌ You already added a choice. It's one per person.")
     if len(state["choices"]) >= MAX_CHOICES:
-        raise PollError(f"❌ This poll is full. The limit is {MAX_CHOICES} choices.")
+        raise ActionError(f"❌ This poll is full. The limit is {MAX_CHOICES} choices.")
 
 def remove_choice(state: dict, choice_id: int):
     choice = find_choice(state, choice_id)
@@ -214,7 +213,7 @@ def build_card(poll_id: int, state: dict) -> discord.ui.LayoutView:
         if ended:
             card.add_item(text)
         else:
-            card.add_item(ui.Section(text, accessory=PollPress(poll_id, "vote", choice["id"], label="Vote")))
+            card.add_item(ui.Section(text, accessory=live.Button(poll_id, "vote", choice["id"], label="Vote")))
     card.add_item(ui.Separator())
 
     people = f"{voters} {'person' if voters == 1 else 'people'} voted"
@@ -228,15 +227,15 @@ def build_card(poll_id: int, state: dict) -> discord.ui.LayoutView:
 
     row = ui.ActionRow()
     if state["public"]:
-        row.add_item(PollPress(poll_id, "names", label="See Votes", emoji="👀"))
+        row.add_item(live.Button(poll_id, "names", label="See Votes", emoji="👀"))
     if not ended:
         if state["adding"] and len(state["choices"]) < MAX_CHOICES:
-            row.add_item(PollPress(poll_id, "add", label="Add a Choice", emoji="➕"))
+            row.add_item(live.Button(poll_id, "add", label="Add a Choice", emoji="➕"))
         if any(choice["added"] for choice in state["choices"]):
-            row.add_item(PollPress(poll_id, "remove", label="Remove a Choice", emoji="🗑️"))
-        row.add_item(PollPress(poll_id, "end", label="End", emoji="🛑"))
+            row.add_item(live.Button(poll_id, "remove", label="Remove a Choice", emoji="🗑️"))
+        row.add_item(live.Button(poll_id, "end", label="End", emoji="🛑"))
     elif not ahead and voters:
-        row.add_item(PollPress(poll_id, "pick", label="Pick for Us", emoji="🎲", style=style.primary))
+        row.add_item(live.Button(poll_id, "pick", label="Pick for Us", emoji="🎲", style=style.primary))
     if row.children:
         card.add_item(row)
 
@@ -248,114 +247,70 @@ def build_card(poll_id: int, state: dict) -> discord.ui.LayoutView:
 
 MAKER_ONLY = {"remove", "end", "pick"}
 
-# One lock per poll, so simultaneous clicks are applied one after another
-_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+class PollMessage(LiveMessage):
+    table = "card_polls"
+    prefix = "cardpoll"
+    keep_seconds = 30 * 86400  # After it ends
+    forms = {"add", "remove"}
 
-def lock_for(poll_id: int) -> asyncio.Lock:
-    lock = _locks.get(poll_id)
-    if lock is None:
-        lock = _locks[poll_id] = asyncio.Lock()
-    return lock
+    def refusal(self, interaction, state, action):
+        if action in MAKER_ONLY and interaction.user.id != state["maker"] and not interaction.client.is_allowed(interaction):
+            return f"❌ Only <@{state['maker']}> can do that."
 
-async def load(db, poll_id: int) -> dict:
-    row = await db.async_get_card_poll(poll_id)
-    if row is None:
-        raise PollError("❌ I don't have this poll anymore.")
-    return json.loads(row)
+    def idle_since(self, state):
+        return state.get("ended_at", int(time.time())) if state["ended"] else state["end"]
 
-def check_allowed(interaction: discord.Interaction, state: dict, action: str):
-    if action in MAKER_ONLY and interaction.user.id != state["maker"] and not interaction.client.is_allowed(interaction):
-        raise PollError(f"❌ Only <@{state['maker']}> can do that.")
+    def draw(self, message_id, state):
+        return {"view": build_card(message_id, state), "allowed_mentions": NO_PINGS}
 
-async def save_and_show(interaction: discord.Interaction, poll_id: int, state: dict):
-    await interaction.client.db.async_save_card_poll(poll_id, json.dumps(state))
-    await interaction.edit_original_response(view=build_card(poll_id, state), allowed_mentions=NO_PINGS)
+    async def gone(self, interaction):
+        raise ActionError("❌ I don't have this poll anymore.")
 
-async def end_here(interaction: discord.Interaction, poll_id: int, state: dict):
-    """Ends a poll by answering a click, which also works in servers the bot isn't in."""
-    state["ended"] = True
-    await interaction.client.db.async_stop_card_poll_timer(poll_id)
-    await save_and_show(interaction, poll_id, state)
-    await interaction.followup.send(result_text(state), allowed_mentions=NO_PINGS)
-
-async def change(interaction: discord.Interaction, poll_id: int, action: str, work):
-    """Runs work(state) on a poll that is still open, then updates its card. Returns what work returned."""
-    async with lock_for(poll_id):
-        state = await load(interaction.client.db, poll_id)
-        check_allowed(interaction, state, action)
+    def form(self, message_id, state, action, user_id):
         if is_over(state):
-            if state["ended"]:
-                await save_and_show(interaction, poll_id, state)  # The card they clicked was out of date
-            else:
-                await end_here(interaction, poll_id, state)
-            raise PollError("⌛ This poll has ended.")
-        result = work(state)
-        await save_and_show(interaction, poll_id, state)
-        return result
+            return None
+        if action == "add":
+            check_can_add(state, user_id)
+            return AddChoiceModal(message_id)
+        return RemoveChoiceModal(message_id, state) if any(choice["added"] for choice in state["choices"]) else None
 
-async def handle_press(interaction: discord.Interaction, poll_id: int, action: str, arg: str):
-    db, user_id = interaction.client.db, interaction.user.id
-    if action in ("add", "remove"):
-        # Discord only accepts a form as the first reply, so this can't be deferred
-        state = await load(db, poll_id)
-        check_allowed(interaction, state, action)
-        if not is_over(state):
-            if action == "add":
-                check_can_add(state, user_id)
-                await interaction.response.send_modal(AddChoiceModal(poll_id))
-                return
-            if any(choice["added"] for choice in state["choices"]):
-                await interaction.response.send_modal(RemoveChoiceModal(poll_id, state))
-                return
-
-    await interaction.response.defer()
-    if action == "names":
-        state = await load(db, poll_id)
-        if state["public"]:
-            await interaction.followup.send(embed=votes_embed(state), ephemeral=True)
-    elif action == "vote":
-        told = await change(interaction, poll_id, action, lambda state: vote(state, user_id, int(arg)))
-        await interaction.followup.send(told, ephemeral=True)
-    elif action == "end":
-        async with lock_for(poll_id):
-            state = await load(db, poll_id)
-            check_allowed(interaction, state, action)
-            if state["ended"]:
-                await save_and_show(interaction, poll_id, state)
-            else:
-                await end_here(interaction, poll_id, state)
-    elif action == "pick":
-        async with lock_for(poll_id):
-            state = await load(db, poll_id)
-            check_allowed(interaction, state, action)
+    async def act(self, interaction, message_id, state, action, arg):
+        if action == "names":
+            if state["public"]:
+                await interaction.followup.send(embed=votes_embed(state), ephemeral=True)
+        elif action == "pick":
             settled = state["picked"] is not None
             pick(state)
-            await save_and_show(interaction, poll_id, state)
+            await self.update(interaction, message_id, state)
             if not settled:
                 await interaction.followup.send(result_text(state), allowed_mentions=NO_PINGS)
-    else:
-        await change(interaction, poll_id, action, lambda state: None)  # Only refreshes or ends the card
+        elif action == "end" or is_over(state):
+            if state["ended"]:
+                await self.update(interaction, message_id, state)  # The card they clicked was out of date
+            else:
+                await self.end_here(interaction, message_id, state)
+            if action != "end":
+                raise ActionError("⌛ This poll has ended.")
+        else:
+            told = None
+            if action == "vote":
+                told = vote(state, interaction.user.id, int(arg))
+            elif action == "add":
+                add_choice(state, interaction.user.id, arg)
+            elif action == "remove" and arg:
+                remove_choice(state, int(arg))
+            await self.update(interaction, message_id, state)
+            if told:
+                await interaction.followup.send(told, ephemeral=True)
 
-# Everything needed is in the custom_id and the database, so these keep working after a restart.
-class PollPress(discord.ui.DynamicItem[discord.ui.Button], template=r"cardpoll:(?P<id>\d+):(?P<action>[a-z]+):(?P<arg>\d*)"):
-    def __init__(self, poll_id: int, action: str, arg: int | str = "", *, label: str = None, emoji=None, style=discord.ButtonStyle.secondary):
-        super().__init__(discord.ui.Button(label=label or action.title(), emoji=emoji, style=style, custom_id=f"cardpoll:{poll_id}:{action}:{arg}"))
-        self.poll_id = poll_id
-        self.action = action
-        self.arg = str(arg)
+    async def end_here(self, interaction: discord.Interaction, poll_id: int, state: dict):
+        """Ends a poll by answering a click, which also works in servers the bot isn't in."""
+        finish(state)
+        await interaction.client.db.async_stop_card_poll_timer(poll_id)
+        await self.update(interaction, poll_id, state)
+        await interaction.followup.send(result_text(state), allowed_mentions=NO_PINGS)
 
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["id"]), match["action"], match["arg"])
-
-    async def callback(self, interaction: discord.Interaction):
-        try:
-            await handle_press(interaction, self.poll_id, self.action, self.arg)
-        except PollError as e:
-            await respond(interaction, str(e))
-        except Exception as e:
-            log.exception("Error with poll button %s", self.action)
-            await respond(interaction, explain_error(e))
+live = PollMessage()
 
 # --- Forms ---
 
@@ -367,11 +322,7 @@ class AddChoiceModal(SafeModal, title="Add a choice"):
         self.add_item(discord.ui.Label(text="Your choice", component=self.text))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        try:
-            await change(interaction, self.poll_id, "add", lambda state: add_choice(state, interaction.user.id, self.text.value))
-        except PollError as e:
-            await respond(interaction, str(e))
+        await live.run(interaction, self.poll_id, "add", self.text.value)
 
 class RemoveChoiceModal(SafeModal, title="Remove a choice"):
     def __init__(self, poll_id: int, state: dict):
@@ -383,11 +334,7 @@ class RemoveChoiceModal(SafeModal, title="Remove a choice"):
         self.add_item(discord.ui.Label(text="Which one?", description="Its votes are removed too.", component=self.choice))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        try:
-            await change(interaction, self.poll_id, "remove", lambda state: remove_choice(state, int(self.choice.values[0])))
-        except PollError as e:
-            await respond(interaction, str(e))
+        await live.run(interaction, self.poll_id, "remove", self.choice.values[0])
 
 class NewPollModal(SafeModal, title="New poll"):
     def __init__(self, cog: "PollsCog", question: str = "", choices: str = ""):
@@ -413,7 +360,7 @@ class NewPollModal(SafeModal, title="New poll"):
     async def on_submit(self, interaction: discord.Interaction):
         try:
             choices = clean_choices(split_lines(self.choices.value))
-        except PollError as e:
+        except ActionError as e:
             # The form is gone by now, so hand back what they typed
             typed = f"{self.question.value}\n{self.choices.value}".replace("```", "")
             await respond(interaction, f"{e}\nHere's what you typed, so you can paste it into a new `/poll`:\n```\n{typed}\n```")
@@ -491,16 +438,10 @@ class PollsCog(commands.Cog):
     async def post(self, interaction: discord.Interaction, question: str, choices: list[str], length: int, **extras):
         end = int(time.time()) + length if length else None
         state = new_poll(question, choices, interaction.user.id, end, **extras)
-        db = self.bot.db
-        poll_id = await db.async_create_card_poll(interaction.guild_id, interaction.channel_id, end, json.dumps(state))
-        try:
-            # Answers directly instead of deferring, because saving is quick and this gives the new message's ID
-            posted = await interaction.response.send_message(view=build_card(poll_id, state), allowed_mentions=NO_PINGS)
-        except discord.HTTPException:
-            await db.async_delete_card_poll(poll_id)
-            raise
-        await db.async_set_card_poll_message(poll_id, posted.message_id)
-        self.bot.tracked_messages.add(posted.message_id)
+        # Answers directly instead of deferring, because saving is quick and this gives the new message's ID
+        poll_id, message_id = await live.post(interaction, state, guild_id=interaction.guild_id, channel_id=interaction.channel_id, end_time=end)
+        await self.bot.db.async_set_card_poll_message(poll_id, message_id)
+        self.bot.tracked_messages.add(message_id)
 
     @app_commands.command(name="poll", description="Makes a poll with live results. Leave everything empty to open a form.")
     @app_commands.describe(
@@ -521,7 +462,7 @@ class PollsCog(commands.Cog):
             return
         try:
             choices = clean_choices(split_typed(options))
-        except PollError as e:
+        except ActionError as e:
             await respond(interaction, f"{e} Separate them with commas, like `Valorant, Siege, Minecraft`.")
             return
         await self.post(interaction, question, choices, DEFAULT_LENGTH)
@@ -553,22 +494,22 @@ class PollsCog(commands.Cog):
                 await db.async_stop_card_poll_timer(poll_id)
             return
         message = channel.get_partial_message(message_id)
-        async with lock_for(poll_id):
-            state = await load(db, poll_id)
-            if state["ended"]:
-                return  # Someone pressed End a moment ago
-            state["ended"] = True
+        async with live.lock(poll_id):
+            state = await live.load(db, poll_id)
+            if state is None or state["ended"]:
+                return  # Someone pressed End or deleted it a moment ago
+            finish(state)
             try:
-                await message.edit(view=build_card(poll_id, state), allowed_mentions=NO_PINGS)
+                await message.edit(**live.draw(poll_id, state))
             except discord.NotFound:
-                await db.async_delete_card_poll(poll_id)
+                await db.async_delete_live(live.table, poll_id)
                 return
             except discord.HTTPException as e:
                 if isinstance(e, discord.Forbidden) or time.time() - end_time > GIVE_UP_ON_ENDING:
                     log.info("Leaving poll %s for the next click to end: %s", poll_id, e)
                     await db.async_stop_card_poll_timer(poll_id)
                 return
-            await db.async_save_card_poll(poll_id, json.dumps(state))
+            await live.save(db, poll_id, state)
             await db.async_stop_card_poll_timer(poll_id)
         try:
             await message.reply(result_text(state), allowed_mentions=NO_PINGS)
@@ -576,5 +517,5 @@ class PollsCog(commands.Cog):
             log.info("Could not announce the result of poll %s: %s", poll_id, e)
 
 async def setup(bot):
-    bot.add_dynamic_items(PollPress)
+    bot.add_dynamic_items(live.Button)
     await bot.add_cog(PollsCog(bot))

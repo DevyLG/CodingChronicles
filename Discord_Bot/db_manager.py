@@ -59,6 +59,14 @@ CHANNEL_MODES = {
     "smash_or_pass_channels": "smash_or_pass",
 }
 
+# Messages with buttons that keep their state as JSON (cogs/live.py)
+# table  ->  (ID column, column with the time since when it can be forgotten, or NULL for never)
+LIVE_TABLES = {
+    "squads": ("squad_id", "updated_at"),
+    "tournaments": ("tournament_id", "updated_at"),
+    "card_polls": ("poll_id", "closes_at"),
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_admins (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
 CREATE TABLE IF NOT EXISTS voicebanned_members (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id));
@@ -109,10 +117,10 @@ CREATE TABLE IF NOT EXISTS poll_votes (
     message_id INTEGER, user_id INTEGER, option_index INTEGER, PRIMARY KEY (message_id, user_id)
 );
 -- polls and poll_votes hold polls from before the card design. state_json is described in cogs/polls.py.
--- end_time is when the bot still has to end the poll by itself, or NULL
+-- end_time is when the bot still has to end the poll by itself, or NULL. closes_at is when it ends or ended, or NULL
 CREATE TABLE IF NOT EXISTS card_polls (
     poll_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
-    end_time INTEGER, state_json TEXT
+    end_time INTEGER, state_json TEXT, closes_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS tournaments (
     tournament_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, host_id INTEGER, state_json TEXT, updated_at INTEGER
@@ -327,6 +335,20 @@ class DatabaseManager:
             for table in ("pending_voice_unmutes", "muted_members"):
                 conn.execute(f"INSERT OR IGNORE INTO voice_muted_members (guild_id, user_id) SELECT guild_id, user_id FROM {table}")
             conn.execute("DROP TABLE pending_voice_unmutes")
+
+        # Tournaments used to keep their host only in a column of its own
+        conn.execute(
+            "UPDATE tournaments SET state_json = json_set(state_json, '$.host', host_id) "
+            "WHERE json_valid(state_json) AND json_extract(state_json, '$.host') IS NULL"
+        )
+
+        # Polls used to be kept forever. The ones that have already ended get their full time from now on
+        if "closes_at" not in columns("card_polls"):
+            add_column("card_polls", "closes_at", "INTEGER")
+            conn.execute(
+                "UPDATE card_polls SET closes_at = CASE WHEN json_extract(state_json, '$.ended') THEN ? ELSE json_extract(state_json, '$.end') END "
+                "WHERE json_valid(state_json)", (int(time.time()),)
+            )
 
         add_column("giveaways", "required_role_id", "INTEGER")
         add_column("giveaways", "winners_json", "TEXT")
@@ -583,21 +605,8 @@ class DatabaseManager:
 
     # --- Polls ---
 
-    async def async_create_card_poll(self, guild_id: int | None, channel_id: int, end_time: int | None, state_json: str) -> int:
-        cursor = await self._write(
-            "INSERT INTO card_polls (guild_id, channel_id, end_time, state_json) VALUES (?, ?, ?, ?)", (guild_id, channel_id, end_time, state_json)
-        )
-        return cursor.lastrowid
-
     async def async_set_card_poll_message(self, poll_id: int, message_id: int):
         await self._write("UPDATE card_polls SET message_id = ? WHERE poll_id = ?", (message_id, poll_id))
-
-    async def async_get_card_poll(self, poll_id: int) -> str | None:
-        row = await self._fetch_one("SELECT state_json FROM card_polls WHERE poll_id = ?", (poll_id,))
-        return row[0] if row else None
-
-    async def async_save_card_poll(self, poll_id: int, state_json: str):
-        await self._write("UPDATE card_polls SET state_json = ? WHERE poll_id = ?", (state_json, poll_id))
 
     async def async_stop_card_poll_timer(self, poll_id: int):
         await self._write("UPDATE card_polls SET end_time = NULL WHERE poll_id = ?", (poll_id,))
@@ -606,9 +615,6 @@ class DatabaseManager:
         return await self._fetch(
             "SELECT poll_id, channel_id, message_id, end_time FROM card_polls WHERE end_time <= ? AND message_id IS NOT NULL", (now,)
         )
-
-    async def async_delete_card_poll(self, poll_id: int):
-        await self._write("DELETE FROM card_polls WHERE poll_id = ?", (poll_id,))
 
     # Polls from before the card design
 
@@ -697,41 +703,27 @@ class DatabaseManager:
     async def async_delete_reminder(self, reminder_id: int):
         await self._write("DELETE FROM reminders WHERE reminder_id = ?", (reminder_id,))
 
-    # --- Tournaments ---
+    # --- Messages with buttons (cogs/live.py) ---
 
-    async def async_create_tournament(self, guild_id: int | None, host_id: int, state_json: str, now: int) -> int:
+    async def async_create_live(self, table: str, state_json: str, idle_since: int | None, **columns) -> int:
+        columns = {"state_json": state_json, LIVE_TABLES[table][1]: idle_since, **columns}
         cursor = await self._write(
-            "INSERT INTO tournaments (guild_id, host_id, state_json, updated_at) VALUES (?, ?, ?, ?)", (guild_id, host_id, state_json, now)
+            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})", tuple(columns.values())
         )
         return cursor.lastrowid
 
-    async def async_get_tournament(self, tournament_id: int):
-        """Returns (host_id, state_json) or None."""
-        return await self._fetch_one("SELECT host_id, state_json FROM tournaments WHERE tournament_id = ?", (tournament_id,))
+    async def async_load_live(self, table: str, live_id: int, older_than: int) -> str | None:
+        """Returns None if it doesn't exist or has been idle since before older_than."""
+        key, idle = LIVE_TABLES[table]
+        row = await self._fetch_one(f"SELECT state_json FROM {table} WHERE {key} = ? AND ({idle} IS NULL OR {idle} >= ?)", (live_id, older_than))
+        return row[0] if row else None
 
-    async def async_save_tournament(self, tournament_id: int, state_json: str, now: int):
-        await self._write("UPDATE tournaments SET state_json = ?, updated_at = ? WHERE tournament_id = ?", (state_json, now, tournament_id))
+    async def async_save_live(self, table: str, live_id: int, state_json: str, idle_since: int | None):
+        key, idle = LIVE_TABLES[table]
+        await self._write(f"UPDATE {table} SET state_json = ?, {idle} = ? WHERE {key} = ?", (state_json, idle_since, live_id))
 
-    async def async_delete_tournament(self, tournament_id: int):
-        await self._write("DELETE FROM tournaments WHERE tournament_id = ?", (tournament_id,))
+    async def async_delete_live(self, table: str, live_id: int):
+        await self._write(f"DELETE FROM {table} WHERE {LIVE_TABLES[table][0]} = ?", (live_id,))
 
-    async def async_prune_tournaments(self, older_than: int):
-        await self._write("DELETE FROM tournaments WHERE updated_at < ?", (older_than,))
-
-    # --- Squads ---
-
-    async def async_create_squad(self, state_json: str, now: int) -> int:
-        return (await self._write("INSERT INTO squads (state_json, updated_at) VALUES (?, ?)", (state_json, now))).lastrowid
-
-    async def async_get_squad(self, squad_id: int):
-        """Returns (state_json, updated_at) or None."""
-        return await self._fetch_one("SELECT state_json, updated_at FROM squads WHERE squad_id = ?", (squad_id,))
-
-    async def async_save_squad(self, squad_id: int, state_json: str, now: int):
-        await self._write("UPDATE squads SET state_json = ?, updated_at = ? WHERE squad_id = ?", (state_json, now, squad_id))
-
-    async def async_delete_squad(self, squad_id: int):
-        await self._write("DELETE FROM squads WHERE squad_id = ?", (squad_id,))
-
-    async def async_prune_squads(self, older_than: int):
-        await self._write("DELETE FROM squads WHERE updated_at < ?", (older_than,))
+    async def async_forget_old_live(self, table: str, older_than: int):
+        await self._write(f"DELETE FROM {table} WHERE {LIVE_TABLES[table][1]} < ?", (older_than,))

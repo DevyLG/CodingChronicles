@@ -1,22 +1,15 @@
-import asyncio
-import json
-import logging
 import random
-import time
-import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.live import ActionError, LiveMessage
 from cogs.siegeroulette import ATTACK_COLOR, DEFENSE_COLOR, pick_loadout, siege
-from cogs.utils import SafeModal, clean_name, explain_error, number_repeats, respond, split_names, truncate
-
-log = logging.getLogger("bot.squads")
+from cogs.utils import SafeModal, clean_name, number_repeats, respond, split_names, truncate
 
 MAX_TEAMS = 25
 MAX_PLAYERS = 100
 NAME_LENGTH = 32
 SIEGE_TEAM_SIZE = 5
-CLOSE_AFTER_SECONDS = 12 * 3600
 REMEMBERED_OPS = 3
 REMEMBERED_STRATS = 10
 
@@ -29,9 +22,6 @@ SIDES = {"attack": ("⚔️", "Attack"), "defense": ("🛡️", "Defense")}
 #   sides (one per team in this round), picks ({key: {op, loadout, rerolled}}), strats (one per team),
 #   recent_ops ({key: latest operators}), recent_strats
 # A player's key is their user ID, or "name:<name>" if the host typed them in.
-
-class ActionError(Exception):
-    """A message to show the user instead of applying their action."""
 
 def guest_key(name: str) -> str:
     return f"name:{name}"
@@ -231,7 +221,7 @@ def build_view(squad_id: int, state: dict) -> discord.ui.View:
     style = discord.ButtonStyle
 
     def button(action, label, emoji, row, color=style.secondary, arg=""):
-        view.add_item(SquadButton(squad_id, action, str(arg), label=label, emoji=emoji, row=row, style=color))
+        view.add_item(live.Button(squad_id, action, arg, label=label, emoji=emoji, row=row, style=color))
 
     playing, teams = state["round"] > 0, state["teams"]
     button("join", "Join", "✋", 0, style.success)
@@ -284,72 +274,46 @@ def apply_action(state: dict, action: str, arg: str, user: discord.abc.User):
         elif action in SIDES and not state["teams"]:
             roll(state, action)
 
-# One lock per squad, so simultaneous clicks are applied one after another
-_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+class SquadMessage(LiveMessage):
+    table = "squads"
+    prefix = "squad"
+    keep_seconds = 12 * 3600
+    forms = {"names"}
 
-def lock_for(squad_id: int) -> asyncio.Lock:
-    lock = _locks.get(squad_id)
-    if lock is None:
-        lock = _locks[squad_id] = asyncio.Lock()
-    return lock
+    def refusal(self, interaction, state, action):
+        if action in ANYONE or interaction.user.id == state["host"] or (action == "end" and interaction.client.is_allowed(interaction)):
+            return None
+        return f"❌ Only <@{state['host']}> can do that. You can start your own squad with `/teams`."
 
-async def load(interaction: discord.Interaction, squad_id: int, action: str) -> dict | None:
-    """The squad, or None after telling the user why they can't do this."""
-    db = interaction.client.db
-    row = await db.async_get_squad(squad_id)
-    if row is None or row[1] < time.time() - CLOSE_AFTER_SECONDS:
-        await db.async_delete_squad(squad_id)
-        reason = "This squad was closed because nobody used it for a while."
+    def form(self, message_id, state, action, user_id):
+        return NamesModal(message_id, state)
+
+    def draw(self, message_id, state):
+        return {"embed": build_embed(state), "view": build_view(message_id, state)}
+
+    async def gone(self, interaction):
+        closed = closed_embed("This squad was closed because nobody used it for a while.")
         if interaction.response.is_done():
-            await interaction.edit_original_response(embed=closed_embed(reason), view=None)
+            await interaction.edit_original_response(embed=closed, view=None)
         else:
-            await interaction.response.edit_message(embed=closed_embed(reason), view=None)
-        return None
-    state = json.loads(row[0])
-    if action in ANYONE or interaction.user.id == state["host"] or (action == "end" and interaction.client.is_allowed(interaction)):
-        return state
-    await respond(interaction, f"❌ Only <@{state['host']}> can do that. You can start your own squad with `/teams`.")
-    return None
+            await interaction.response.edit_message(embed=closed, view=None)
 
-async def save_and_show(interaction: discord.Interaction, squad_id: int, state: dict):
-    await interaction.client.db.async_save_squad(squad_id, json.dumps(state), int(time.time()))
-    await interaction.edit_original_response(embed=build_embed(state), view=build_view(squad_id, state))
-
-async def handle_action(interaction: discord.Interaction, squad_id: int, action: str, arg: str):
-    if action == "names":
-        # Discord only accepts a form as the first reply, so this can't be deferred
-        if state := await load(interaction, squad_id, action):
-            await interaction.response.send_modal(NamesModal(squad_id, state))
-        return
-
-    await interaction.response.defer()
-    async with lock_for(squad_id):
-        state = await load(interaction, squad_id, action)
-        if state is None:
-            return
-        try:
-            if action == "strat":
-                await interaction.followup.send(secret_strats(state, interaction.user.id), ephemeral=True)
-            elif action == "end":
-                await interaction.client.db.async_delete_squad(squad_id)
-                await interaction.edit_original_response(embed=closed_embed("This squad has ended."), view=None)
-            elif action == "move":
-                await repost(interaction, build_embed(state), build_view(squad_id, state))
+    async def act(self, interaction, message_id, state, action, arg):
+        if action == "strat":
+            await interaction.followup.send(secret_strats(state, interaction.user.id), ephemeral=True)
+        elif action == "end":
+            await interaction.client.db.async_delete_live(self.table, message_id)
+            await interaction.edit_original_response(embed=closed_embed("This squad has ended."), view=None)
+        elif action == "move":
+            await self.move_down(interaction, message_id, state)
+        else:
+            if action == "names":
+                set_guests(state, arg)
             else:
                 apply_action(state, action, arg, interaction.user)
-                await save_and_show(interaction, squad_id, state)
-        except ActionError as e:
-            await interaction.followup.send(str(e), ephemeral=True)
+            await self.update(interaction, message_id, state)
 
-async def repost(interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View):
-    """Moves the message that was clicked to the bottom of the chat."""
-    # Post the new one first, so a failure can't leave people without a message
-    await interaction.followup.send(embed=embed, view=view)
-    try:
-        await interaction.delete_original_response()
-    except discord.HTTPException as e:
-        log.info("Could not delete an old message after moving it down: %s", e)
-        await interaction.edit_original_response(embed=discord.Embed(description="⬇️ This moved down."), view=None)
+live = SquadMessage()
 
 class NamesModal(SafeModal, title="Players who can't press Join"):
     names = discord.ui.TextInput(
@@ -363,38 +327,8 @@ class NamesModal(SafeModal, title="Players who can't press Join"):
         self.names.default = ", ".join(name for key, name in state["players"].items() if is_guest(key))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        async with lock_for(self.squad_id):
-            state = await load(interaction, self.squad_id, "names")
-            if state is None:
-                return
-            try:
-                set_guests(state, [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)])
-            except ActionError as e:
-                await interaction.followup.send(str(e), ephemeral=True)
-                return
-            await save_and_show(interaction, self.squad_id, state)
-
-# Everything needed is in the custom_id and the database, so these keep working after a restart.
-class SquadButton(discord.ui.DynamicItem[discord.ui.Button], template=r"squad:(?P<id>\d+):(?P<action>[a-z]+):(?P<arg>\d*)"):
-    def __init__(self, squad_id: int, action: str, arg: str = "", *, label: str = None, style=discord.ButtonStyle.secondary, emoji=None, row: int = None):
-        super().__init__(discord.ui.Button(
-            label=label or action.title(), style=style, emoji=emoji, row=row, custom_id=f"squad:{squad_id}:{action}:{arg}"
-        ))
-        self.squad_id = squad_id
-        self.action = action
-        self.arg = arg
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match):
-        return cls(int(match["id"]), match["action"], match["arg"])
-
-    async def callback(self, interaction: discord.Interaction):
-        try:
-            await handle_action(interaction, self.squad_id, self.action, self.arg)
-        except Exception as e:
-            log.exception("Error with squad button %s", self.action)
-            await respond(interaction, explain_error(e))
+        names = [clean_name(name, NAME_LENGTH) for name in split_names(self.names.value)]
+        await live.run(interaction, self.squad_id, "names", names)
 
 # --- Commands ---
 
@@ -428,14 +362,7 @@ class SquadsCog(commands.Cog):
         """Posts the Join screen."""
         if not interaction.response.is_done():
             await interaction.response.defer()
-        now = int(time.time())
-        await self.bot.db.async_prune_squads(now - CLOSE_AFTER_SECONDS)
-        squad_id = await self.bot.db.async_create_squad(json.dumps(state), now)
-        try:
-            await interaction.followup.send(embed=build_embed(state), view=build_view(squad_id, state))
-        except discord.HTTPException:
-            await self.bot.db.async_delete_squad(squad_id)
-            raise
+        await live.post(interaction, state)
 
     async def open_for(self, interaction: discord.Interaction, team_count: int = 2, team_size: int | None = None):
         """Posts a Join screen that only has the host on it."""
@@ -487,5 +414,5 @@ class SquadsCog(commands.Cog):
         await self.open(interaction, state)
 
 async def setup(bot):
-    bot.add_dynamic_items(SquadButton)
+    bot.add_dynamic_items(live.Button)
     await bot.add_cog(SquadsCog(bot))
