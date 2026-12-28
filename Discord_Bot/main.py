@@ -18,6 +18,8 @@ log = logging.getLogger("bot")
 # --- Configuration & Environment ---
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Shared code in the cogs folder that isn't a feature by itself
+NOT_FEATURES = {'utils.py', 'logs.py'}
 COGS_DIR = os.path.join(BASE_DIR, "cogs")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -115,7 +117,7 @@ class MyBot(commands.Bot):
 
     async def load_cogs(self):
         for filename in sorted(os.listdir(COGS_DIR)):
-            if not filename.endswith('.py') or filename == 'utils.py':
+            if not filename.endswith('.py') or filename in NOT_FEATURES:
                 continue
             try:
                 await self.load_extension(f'cogs.{filename[:-3]}')
@@ -254,20 +256,6 @@ class MyBot(commands.Bot):
 
     def is_muted(self, guild_id: int, user_id: int) -> bool:
         return self.has("muted_members", guild_id, user_id)
-
-    def get_log_channel(self, guild: discord.Guild) -> discord.TextChannel | None:
-        """Returns the configured log channel (custom mod log -> honeypot log -> None).
-
-        Never falls back to the system channel: it is usually public, and logs contain private content.
-        """
-        if not guild:
-            return None
-        for channels in (self.mod_log_channels, self.honeypot_log_channels):
-            channel_id = channels.get(guild.id)
-            channel = guild.get_channel(channel_id) if channel_id else None
-            if channel:
-                return channel
-        return None
 
 
 bot = MyBot(

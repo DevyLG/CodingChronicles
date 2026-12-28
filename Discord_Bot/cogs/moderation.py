@@ -2,7 +2,8 @@ import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_allowed, deny_if_outranked, log_mod_action, user_label
+from cogs.logs import log_mod_action
+from cogs.utils import check_is_allowed, deny_if_outranked, user_label
 
 MAX_MOVES = 15
 PURGE_SEARCH_LIMIT = 2000

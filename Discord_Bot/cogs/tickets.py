@@ -4,6 +4,7 @@ import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.logs import log_channel, send_log
 from cogs.utils import SafeView, check_is_allowed, respond, truncate
 
 log = logging.getLogger("bot.tickets")
@@ -65,8 +66,8 @@ class TicketsCog(commands.GroupCog, name="ticket", description="Private support 
     async def close_with_transcript(self, interaction: discord.Interaction):
         channel = interaction.channel
         # Never delete the ticket unless its transcript has somewhere to go
-        log_channel = self.bot.get_log_channel(interaction.guild)
-        if not log_channel:
+        destination = log_channel(self.bot, interaction.guild)
+        if not destination:
             await interaction.followup.send(
                 "⚠️ **Ticket not closed**: there is no log channel to save the transcript to. "
                 "Staff can set one with `/setlogchannel` and close again, or use `/ticket delete` to remove it without a transcript."
@@ -84,12 +85,9 @@ class TicketsCog(commands.GroupCog, name="ticket", description="Private support 
         embed = discord.Embed(title="🎟️ Ticket Closed", color=discord.Color.red(), timestamp=discord.utils.utcnow())
         embed.add_field(name="Ticket", value=channel.name)
         embed.add_field(name="Closed By", value=f"{interaction.user.mention} ({interaction.user})")
-        try:
-            await log_channel.send(embed=embed, file=transcript)
-        except Exception as e:
-            log.warning("Could not save the transcript of %s: %s", channel.name, e)
+        if not await send_log(self.bot, interaction.guild, embed, file=transcript):
             await interaction.followup.send(
-                f"⚠️ **Ticket not closed**: the transcript could not be posted to {log_channel.mention}. "
+                f"⚠️ **Ticket not closed**: the transcript could not be posted to {destination.mention}. "
                 "Staff should check my permissions there and close again, or use `/ticket delete` to remove it without a transcript."
             )
             return

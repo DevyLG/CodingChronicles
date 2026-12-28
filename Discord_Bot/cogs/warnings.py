@@ -2,7 +2,8 @@ from datetime import datetime, timezone
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_allowed, deny_if_outranked, log_mod_action, truncate, try_send, user_label
+from cogs.logs import log_mod_action
+from cogs.utils import check_is_allowed, deny_if_outranked, truncate, try_send, user_label
 
 def format_date(timestamp: str) -> str:
     """The database stores UTC text; Discord shows <t:...> in each reader's own time zone."""

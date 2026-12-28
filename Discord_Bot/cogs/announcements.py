@@ -1,7 +1,8 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import SafeModal, check_is_allowed, log_mod_action, parse_color
+from cogs.logs import log_mod_action
+from cogs.utils import SafeModal, check_is_allowed, parse_color
 
 class AnnouncementModal(SafeModal, title="Create Announcement"):
     announce_title = discord.ui.TextInput(label="Title", placeholder="e.g. Server Maintenance", max_length=256)

@@ -4,7 +4,8 @@ import time
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from cogs.utils import DURATION_HELP, apply_timeout, check_is_allowed, deny_if_outranked, log_mod_action, parse_duration, send_log, user_label
+from cogs.logs import log_mod_action, send_log
+from cogs.utils import DURATION_HELP, apply_timeout, check_is_allowed, deny_if_outranked, parse_duration, user_label
 
 log = logging.getLogger("bot.mutes")
 

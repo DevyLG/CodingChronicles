@@ -7,7 +7,8 @@ import time
 import unicodedata
 from functools import lru_cache
 from itertools import groupby
-from cogs.utils import check_is_allowed, is_exempt, send_log, truncate, try_send, user_label
+from cogs.logs import GENERAL, send_log, set_log_channel
+from cogs.utils import check_is_allowed, is_exempt, truncate, try_send, user_label
 
 log = logging.getLogger("bot.filter")
 
@@ -213,11 +214,8 @@ class FilterCog(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     @check_is_allowed()
     async def setlogchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        await self.bot.set_value("mod_log_channels", interaction.guild_id, channel.id)
-        reply = f"📝 Logs will be posted in {channel.mention}."
-        if channel.permissions_for(interaction.guild.default_role).view_channel:
-            reply += "\n⚠️ Everyone can see that channel. Logs can contain deleted messages and ticket transcripts, so a private channel is better."
-        await interaction.response.send_message(reply, ephemeral=True)
+        warning = await set_log_channel(interaction, GENERAL, channel)
+        await interaction.response.send_message(f"📝 Logs will be posted in {channel.mention}.{warning}", ephemeral=True)
 
     # --- Scanning ---
 

@@ -135,7 +135,7 @@ def number_repeats(names: list[str], limit: int) -> list[str]:
 def user_label(user: discord.abc.User) -> str:
     return f"{user.mention} ({user} / {user.id})"
 
-# --- Replies & logging ---
+# --- Replies ---
 
 async def try_send(target, *args, **kwargs) -> discord.Message | None:
     """Sends a message where failure is acceptable (closed DMs, missing permissions). Returns None if it failed."""
@@ -154,25 +154,6 @@ async def respond(interaction: discord.Interaction, content: str):
             await interaction.response.send_message(content, ephemeral=True)
     except discord.HTTPException as e:
         log.warning("Could not reply to an interaction: %s", e)
-
-async def send_log(bot, guild: discord.Guild, embed: discord.Embed):
-    """Posts to the server's log channel, if there is one."""
-    channel = bot.get_log_channel(guild)
-    if not channel:
-        return
-    try:
-        await channel.send(embed=embed)
-    except discord.HTTPException as e:
-        log.warning("Failed to post '%s' to the log channel in %s: %s", embed.title, guild.name, e)
-
-async def log_mod_action(interaction: discord.Interaction, title: str, **fields):
-    """Records a staff action in the log channel. Fields that are None are left out."""
-    embed = discord.Embed(title=title, color=discord.Color.orange(), timestamp=discord.utils.utcnow())
-    for name, value in fields.items():
-        if value is not None:
-            embed.add_field(name=name.replace("_", " "), value=truncate(str(value), 1024), inline=False)
-    embed.add_field(name="Moderator", value=f"{interaction.user.mention} ({interaction.user.id})", inline=False)
-    await send_log(interaction.client, interaction.guild, embed)
 
 def explain_error(error: Exception) -> str:
     if isinstance(error, discord.Forbidden):

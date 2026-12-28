@@ -3,7 +3,8 @@ import time
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_server_admin, log_mod_action, try_send
+from cogs.logs import HONEYPOT, log_channel, log_mod_action, send_log, set_log_channel
+from cogs.utils import check_is_server_admin, try_send
 
 log = logging.getLogger("bot.honeypot")
 
@@ -49,8 +50,10 @@ class HoneypotCog(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @check_is_server_admin()
     async def honeypot_logs(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        await self.bot.set_value("honeypot_log_channels", interaction.guild_id, channel.id)
-        await interaction.response.send_message(f"✅ Honeypot bans will be logged in {channel.mention}.", ephemeral=True)
+        warning = await set_log_channel(interaction, HONEYPOT, channel)
+        if not log_channel(self.bot, interaction.guild):
+            warning += "\nℹ️ Only honeypot bans go there. Choose a channel for all other logs with `/setlogchannel`."
+        await interaction.response.send_message(f"✅ Honeypot bans will be logged in {channel.mention}.{warning}", ephemeral=True)
 
     @app_commands.command(name="honeypot_disable", description="Turns the honeypot off.")
     @app_commands.allowed_installs(guilds=True, users=False)
@@ -101,10 +104,7 @@ class HoneypotCog(commands.Cog):
             embed.add_field(name="Result", value=f"❌ I couldn't ban them. Check my **Ban Members** permission and role position. ({e})", inline=False)
             log.warning("Honeypot could not ban %s (%s) in %s: %s", author, author.id, guild.name, e)
 
-        channel_id = self.bot.honeypot_log_channels.get(guild.id)
-        channel = (guild.get_channel(channel_id) if channel_id else None) or self.bot.get_log_channel(guild)
-        if channel:
-            await try_send(channel, embed=embed)
+        await send_log(self.bot, guild, embed, setting=HONEYPOT)
 
 async def setup(bot):
     await bot.add_cog(HoneypotCog(bot))

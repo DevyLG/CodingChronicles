@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.logs import log_channel
 from cogs.utils import SafeView, check_is_allowed, truncate
 
 # Which features /help lists under each heading. The commands and descriptions come from the commands themselves.
@@ -120,13 +121,13 @@ class GeneralCog(commands.Cog):
         def in_guild(channel_ids: set[int]) -> str:
             return mentions([i for i in channel_ids if guild.get_channel(i)], "#")
 
-        log_channel = bot.get_log_channel(guild)
+        general_log = log_channel(bot, guild)
         min_days = bot.joinshield_settings.get(guild.id)
         words = len(bot.blocked_words.get(guild.id, ()))
         names = len(bot.enforced_names.get(guild.id, ()))
         sections = {
             "🛡️ Moderation": (
-                ("Log channel", f"✅ {log_channel.mention}" if log_channel else "⚠️ None. Set one with `/setlogchannel`"),
+                ("Log channel", f"✅ {general_log.mention}" if general_log else "⚠️ None. Set one with `/setlogchannel`"),
                 ("Audit log", "✅ On" if bot.audit_log_enabled.get(guild.id) else "❌ Off"),
                 ("Word filter", f"✅ {words} blocked" if words else "❌ Off"),
                 ("Muted", len(bot.muted_members.get(guild.id, ())) or "Nobody"),

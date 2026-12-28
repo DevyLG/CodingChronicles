@@ -1,7 +1,8 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_allowed, send_log, truncate, user_label
+from cogs.logs import log_channel, send_log
+from cogs.utils import check_is_allowed, truncate, user_label
 
 class AuditLogCog(commands.Cog):
     def __init__(self, bot):
@@ -25,7 +26,7 @@ class AuditLogCog(commands.Cog):
         if state == "off":
             await interaction.followup.send("📋 The audit log is now **off**.", ephemeral=True)
             return
-        channel = self.bot.get_log_channel(interaction.guild)
+        channel = log_channel(self.bot, interaction.guild)
         where = f"Events will be posted in {channel.mention}." if channel else "⚠️ There is no log channel yet, so nothing will be posted. Choose one with `/setlogchannel`."
         await interaction.followup.send(f"📋 The audit log is now **on**. {where}", ephemeral=True)
 

@@ -5,7 +5,8 @@ import time
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from cogs.utils import DURATION_HELP, SafeView, check_is_allowed, log_mod_action, parse_color, parse_duration, truncate
+from cogs.logs import log_mod_action
+from cogs.utils import DURATION_HELP, SafeView, check_is_allowed, parse_color, parse_duration, truncate
 from db_manager import Giveaway
 
 log = logging.getLogger("bot.giveaways")

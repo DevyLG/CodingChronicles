@@ -6,7 +6,8 @@ from collections import deque
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from cogs.utils import apply_timeout, check_is_allowed, is_exempt, log_mod_action, send_log, truncate, try_send, user_label
+from cogs.logs import log_channel, log_mod_action, send_log
+from cogs.utils import apply_timeout, check_is_allowed, is_exempt, truncate, try_send, user_label
 
 log = logging.getLogger("bot.antispam")
 
@@ -115,7 +116,7 @@ class AntiSpamCog(commands.Cog):
             missing = [f"**{label}**" for name, label in needed.items() if not getattr(guild.me.guild_permissions, name)]
             if missing:
                 lines.append(f"⚠️ I still need these permissions: {', '.join(missing)}.")
-            if not self.bot.get_log_channel(guild):
+            if not log_channel(self.bot, guild):
                 lines.append("⚠️ There is no log channel, so you won't be told about spam or raids. Set one with `/setlogchannel`.")
             await interaction.followup.send("\n".join(lines), ephemeral=True)
         await log_mod_action(interaction, "🚨 Spam Protection Changed", Protection="On" if enabled else "Off", Invite_Links="Deleted" if invites_blocked else "Allowed")

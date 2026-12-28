@@ -1,7 +1,8 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import check_is_owner, log_mod_action, user_label
+from cogs.logs import log_mod_action
+from cogs.utils import check_is_owner, user_label
 
 class AdminCog(commands.Cog):
     def __init__(self, bot):

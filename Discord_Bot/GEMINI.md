@@ -46,7 +46,7 @@
 ## 5. Documentation & Housekeeping
 - **Help Command Sync**: `/help` is built from the commands' own descriptions, so write those in plain language. Only a new cog needs adding to `HELP_CATEGORIES` in `cogs/general.py`.
 - **Backups**: `cogs/backups.py` saves a daily copy of the database in `backups/` and keeps the latest 7. Never commit that folder.
-- **Mod Logging**: Use `log_mod_action(...)` for staff actions and `send_log(...)` for automatic alerts, both from `cogs.utils`.
+- **Mod Logging**: Use `log_mod_action(...)` for staff actions and `send_log(...)` for automatic alerts, both from `cogs/logs.py`. Everything that posts to a log channel or chooses one goes through that file.
 - **Console Output**: Use `logging.getLogger("bot.<feature>")`, never `print()`.
 - **Tests**: `python -m pytest` in this folder runs `test_bot.py` against made-up servers. It never uses the real token or database. Add a failing test before fixing a bug.
 - **Shared Helpers**: Parse durations, colors and name lists with the helpers in `cogs/utils.py`.

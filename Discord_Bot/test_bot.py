@@ -74,6 +74,10 @@ async def running_bot(tmp_path):
         for name in list(bot.cogs):
             await bot.remove_cog(name)
 
+def log_text(channel) -> str:
+    """Everything that was posted in a log channel."""
+    return " ".join(str(call.kwargs["embed"].to_dict()) for call in channel.send.call_args_list)
+
 async def happens(bot, event, *args):
     """Tells every feature about something that happened on Discord, all at once like discord.py does."""
     await asyncio.gather(*(listener(*args) for cog in bot.cogs.values() for name, listener in cog.get_listeners() if name == event))
@@ -276,7 +280,7 @@ def test_a_prize_name_cannot_ping_everyone(db):
         cog, guild, channel, giveaway_id = await end_giveaway(db, "@everyone Nitro", [10, 11], {10, 11})
         interaction = make_interaction(cog.bot)
         interaction.guild = guild
-        cog.bot.get_log_channel.return_value = None
+        guild.get_channel.return_value = None
         await cog.giveaway_reroll.callback(cog, interaction, giveaway_id, 1)
         return channel.send.call_args_list
 
@@ -300,7 +304,7 @@ def test_invites_edited_into_a_message_are_deleted(before, after, deleted):
         bot = MagicMock(antispam_guilds={GUILD}, invite_block_guilds={GUILD}, honeypot_channels={}, filter_exempt_channels={}, filter_exempt_roles={}, dev_id=0)
         bot.is_muted.return_value = bot.has.return_value = False
         bot.fetch_invite = AsyncMock(return_value=Obj(guild=Obj(id=555)))
-        bot.get_log_channel.return_value = None
+        bot.mod_log_channels = {}
         author = MagicMock(spec=discord.Member, id=USER, bot=False, roles=[], guild_permissions=discord.Permissions.none(), send=AsyncMock())
         channel = MagicMock(id=CHANNEL, parent_id=None, delete_messages=AsyncMock())
         guild = MagicMock(id=GUILD, owner_id=0)
@@ -840,6 +844,43 @@ def test_help_lists_every_feature_under_a_heading(tmp_path):
     pages = asyncio.run(run())
     assert "📦 Other" not in pages
     assert {"mute", "unmute", "voiceban", "purge"} <= {c.name for c in pages["🛡️ Moderation"]}
+
+
+# --- Logs ---
+
+def test_honeypot_logs_never_receive_other_logs_and_both_warn_about_public_channels(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            traps, private = make_channel(50), make_channel(51)
+            trap = make_channel(7)
+            guild = make_guild(traps, private, trap)
+            guild.owner_id = 77
+            traps.permissions_for.return_value = Obj(view_channel=True)
+            private.permissions_for.return_value = Obj(view_channel=False)
+
+            async def choose_channel(name, channel):
+                interaction = make_interaction(bot, 77)
+                interaction.guild = guild
+                cog, callback = command(bot, name)
+                await callback(cog, interaction, channel)
+                return interaction.response.send_message.call_args.args[0]
+
+            await bot.add_to("blocked_words", GUILD, "badword")
+            await bot.set_value("honeypot_channels", GUILD, 7)
+            member = make_member(guild)
+            replies = [await choose_channel("honeypot_logs", traps)]
+            await happens(bot, "on_message", make_message(member, make_channel(), "badword secret"))
+            assert not traps.send.called
+            replies += [await choose_channel("setlogchannel", private), await choose_channel("honeypot_logs", traps)]
+            await happens(bot, "on_message", make_message(make_member(guild, 4), make_channel(), "badword secret"))
+            await happens(bot, "on_message", make_message(member, trap, "buy now"))
+            return replies, log_text(traps), log_text(private)
+
+    replies, traps, private = asyncio.run(run())
+    assert "Everyone can see" in replies[0] and "/setlogchannel" in replies[0]
+    assert "Everyone" not in replies[1] and "/setlogchannel" not in replies[2]
+    assert "Honeypot Triggered" in traps and "secret" not in traps
+    assert "secret" in private and "Honeypot Triggered" not in private
 
 
 # --- Saved settings: memory never runs ahead of the database ---
