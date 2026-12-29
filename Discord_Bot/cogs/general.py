@@ -12,7 +12,7 @@ HELP_CATEGORIES = {
     "🎫 Tickets": ("ticket",),
     "🔊 Temporary Voice": ("tempvoice",),
     "🎉 Community": ("PollsCog", "GiveawaysCog", "RemindersCog", "TournamentCog"),
-    "🐾 Server Pet & Coins": ("PetCog", "EconomyCog"),
+    "🐾 Server Pet & Coins": ("PetCog", "DenCog", "EconomyCog"),
     "🎯 Games & Tools": ("SquadsCog", "SiegeRouletteCog", "UtilityCog", "GeneralCog"),
 }
 

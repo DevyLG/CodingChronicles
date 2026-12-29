@@ -4,6 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from cogs import pet as pets
+from cogs import pet_den
 from cogs.live import ActionError
 from cogs.logs import log_mod_action
 from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, truncate
@@ -91,9 +92,15 @@ class ShopView(SafeView):
         ])
         self.menu.callback = self.pick
         self.add_item(self.menu)
+        if len(pet["forms"]) > 1:
+            self.forms = discord.ui.Select(placeholder="Which creature should it be?", row=2, options=[
+                discord.SelectOption(label=pet_den.CREATURES[species][0], value=species, default=species == pet["species"]) for species in pet["forms"]
+            ])
+            self.forms.callback = self.transform
+            self.add_item(self.forms)
         if picked:
             label, allowed = self.offer(picked)
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.success, disabled=not allowed)
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.success, disabled=not allowed, row=1)
             button.callback = self.confirm
             self.add_item(button)
 
@@ -133,12 +140,18 @@ class ShopView(SafeView):
         embed.add_field(name="Scenes", value=lines(SCENES))
         if self.roles:
             embed.add_field(name="Roles for you", value=truncate("\n".join(f"{role.mention} · {'✅' if role.id in self.owned_roles else f'{price:,} 🪙'}" for role, price in self.roles.items()), 1024), inline=False)
-        embed.set_footer(text="Hats and scenes are for the whole server. Anyone can switch them.")
+        embed.set_footer(text="Hats and scenes are for the whole server. Anyone can switch them. New creatures come from /den.")
         return embed
 
     async def pick(self, interaction: discord.Interaction):
         await interaction.response.defer()
         await self.cog.show_shop(interaction, picked=self.menu.values[0])
+
+    async def transform(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        species = self.forms.values[0]
+        await self.cog.bot.db.async_visit_pet(interaction.guild_id, interaction.user.id, lambda pet, wallet: pets.change_form(pet, species))
+        await self.cog.show_shop(interaction, note=f"✨ {self.pet['name']} turned into a {pet_den.CREATURES[species][0]}!\n-# Press Refresh on its card to see it.")
 
     async def confirm(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -240,7 +253,7 @@ class EconomyCog(commands.Cog):
             ))
         embed.add_field(name="How to earn", inline=False, value=(
             f"Chatting: {CHAT_COINS} a minute\nVoice chat with others: {VOICE_COINS} every {VOICE_MINUTES} minutes\n"
-            f"Playing with the pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%} to everything"
+            f"Playing with the pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%}, and each rank of the den {pet_den.RANK_COINS:.0%}"
         ))
         await interaction.followup.send(embed=embed, ephemeral=True)
 

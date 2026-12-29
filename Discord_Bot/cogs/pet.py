@@ -7,8 +7,9 @@ import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs import pet_den
 from cogs.live import ActionError
-from cogs.pet_art import COLORS, SPECIES, pet_picture
+from cogs.pet_art import SPECIES, pet_picture
 from cogs.utils import SafeModal, clean_name, explain_error, respond
 
 log = logging.getLogger("bot.pet")
@@ -21,7 +22,8 @@ NO_PET = "🥚 This server has no pet yet. The server owner or a bot admin can h
 # A pet is a dict that is saved as JSON:
 # name, species, color, born (Unix time), xp, needs: {need: 0 to 100}, at (Unix time the needs were last counted),
 # hat (or None), scene, owned: [hats and scenes that were bought], played: {user ID: when they last played},
-# helpers: {user ID: XP they gave it}. The user IDs are text, because JSON has no number keys.
+# helpers: {user ID: XP they gave it}, forms: {species: color} of every kind it can turn into,
+# den: the idle game (cogs/pet_den.py). The user IDs are text, because JSON has no number keys.
 
 # need -> (emoji, hours from full to empty, color of its bar)
 NEEDS = {"food": ("🍖", 48, 3), "fun": ("🎾", 72, 1), "clean": ("🫧", 96, 0)}
@@ -40,17 +42,28 @@ CARE = {
 PLAY_WAIT = 2 * 3600
 FINDS = (5, 15)  # Coins someone finds while playing
 
-def new_pet(name: str, now: int) -> dict:
+def new_pet(name: str, now: int, species: str = None) -> dict:
+    """A surprise if no species is given."""
+    species = species or random.choice(list(SPECIES))
+    color = random.choice(SPECIES[species])
     return {
-        "name": name, "species": random.choice(SPECIES), "color": random.choice(list(COLORS)), "born": now, "xp": 0,
+        "name": name, "species": species, "color": color, "forms": {species: color}, "den": pet_den.new_den(), "born": now, "xp": 0,
         "needs": {need: 60 for need in NEEDS}, "at": now, "hat": None, "scene": "meadow", "owned": ["meadow"], "played": {}, "helpers": {}
     }
 
 def catch_up(pet: dict, now: int):
-    """Lowers the needs for the time that passed. A pet gets sad, but it never dies or runs away."""
-    hours = max(0, now - pet["at"]) / 3600
-    for need, (_, lasts, _) in NEEDS.items():
-        pet["needs"][need] = max(0, pet["needs"][need] - hours * 100 / lasts)
+    """Counts the time that passed: the needs go down and the den gathers essence.
+
+    A pet gets sad, but it never dies or runs away.
+    """
+    left = max(0, now - pet["at"])
+    while left > 0:
+        # Hour by hour, because the den slows down as the pet gets less happy. A sad pet stays sad
+        step = left if mood(pet) == "sad" else min(left, 3600)
+        pet_den.gain(pet["den"], pet_den.speed(pet["den"], mood(pet)) * step)
+        for need, (_, lasts, _) in NEEDS.items():
+            pet["needs"][need] = max(0, pet["needs"][need] - step / 3600 * 100 / lasts)
+        left -= step
     pet["at"] = max(now, pet["at"])
 
 def mood(pet: dict) -> str:
@@ -63,8 +76,20 @@ def stage(pet: dict) -> int:
     return max(index for index, (_, xp) in enumerate(STAGES) if pet["xp"] >= xp)
 
 def with_bonus(pet: dict, coins: int) -> int:
-    """What someone earns, counting how the pet feels. Call catch_up() first."""
-    return round(coins * HAPPY_BONUS) if mood(pet) == "happy" else coins
+    """What someone earns, counting how the pet feels and the den's rank. Call catch_up() first."""
+    return round(coins * (HAPPY_BONUS if mood(pet) == "happy" else 1) * (1 + pet_den.RANK_COINS * pet["den"]["rank"]))
+
+def unlock(pet: dict, species: str) -> bool:
+    """Lets the pet turn into another kind. Returns whether that is new."""
+    if species in pet["forms"]:
+        return False
+    pet["forms"][species] = random.choice(SPECIES[species])
+    return True
+
+def change_form(pet: dict, species: str):
+    if species not in pet["forms"]:
+        raise ActionError("❌ That creature has to move into the den first.")
+    pet["species"], pet["color"] = species, pet["forms"][species]
 
 def spend(wallet: dict, price: int):
     if wallet["coins"] < price:
@@ -113,8 +138,8 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
     ui, feeling, index = discord.ui, mood(pet), stage(pet)
     look = {"happy": discord.Color.green(), "okay": discord.Color.gold(), "sad": discord.Color.red()}[feeling]
     card = ui.Container(accent_color=look)
-    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# {STAGES[index][0]} {pet['species']} · hatched <t:{pet['born']}:R>"))
-    card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {pet['species']}, feeling {feeling}")))
+    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# {STAGES[index][0]} {pet_den.CREATURES[pet['species']][0]} · hatched <t:{pet['born']}:R>"))
+    card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {pet_den.CREATURES[pet['species']][0]}, feeling {feeling}")))
 
     lines = [f"{emoji} **{need.title()}** · {pet['needs'][need]:.0f}%\n{draw_bar(pet['needs'][need] / 100, color)}" for need, (emoji, _, color) in NEEDS.items()]
     if index + 1 < len(STAGES):
@@ -137,12 +162,14 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
     card.add_item(ui.TextDisplay(notes))
 
     row = ui.ActionRow()
-    for action, emoji in (("feed", "🍖"), ("play", "🎾"), ("wash", "🫧"), ("shop", "🛍️"), ("look", "🔄")):
+    more = ui.ActionRow()
+    for action, emoji in (("feed", "🍖"), ("play", "🎾"), ("wash", "🫧"), ("den", "🔮"), ("shop", "🛍️"), ("look", "🔄")):
         price = CARE[action][2] if action in CARE else 0
         label = {"look": "Refresh"}.get(action, action.title()) + (f" ({price})" if price else "")
         style = discord.ButtonStyle.primary if action in CARE else discord.ButtonStyle.secondary
-        row.add_item(PetButton(action, label=label, emoji=emoji, style=style))
+        (row if action in CARE else more).add_item(PetButton(action, label=label, emoji=emoji, style=style))
     card.add_item(row)
+    card.add_item(more)
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view
@@ -176,10 +203,15 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
         super().__init__()
         self.cog = cog
         self.pet_name = discord.ui.TextInput(max_length=NAME_LENGTH, placeholder="Biscuit")
-        self.add_item(discord.ui.Label(text="What's its name?", description="What hatches is a surprise.", component=self.pet_name))
+        self.species = discord.ui.Select(options=[
+            discord.SelectOption(label="Surprise us", value="surprise", emoji="🎲", default=True),
+            *(discord.SelectOption(label=name, value=species) for species, (name, _, _) in pet_den.CREATURES.items())
+        ])
+        self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
+        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into the others once they move into its den.", component=self.species))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await self.cog.hatch(interaction, self.pet_name.value)
+        await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")
 
 def tidy_name(text: str) -> str:
     """Leaves out what Discord would turn into formatting or mentions."""
@@ -202,6 +234,9 @@ class PetCog(commands.Cog):
             raise ActionError(NO_PET)
         if action == "shop":
             await self.bot.get_cog("EconomyCog").open_shop(interaction)
+            return
+        if action == "den":
+            await self.bot.get_cog("DenCog").open_den(interaction)
             return
         await interaction.response.defer()
         told = grew = None
@@ -229,13 +264,13 @@ class PetCog(commands.Cog):
         view, picture = await draw(pet)
         await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
 
-    async def hatch(self, interaction: discord.Interaction, name: str):
+    async def hatch(self, interaction: discord.Interaction, name: str, species: str = "surprise"):
         name = tidy_name(name)
         if not name:
             await interaction.response.send_message("❌ That name doesn't work. Use some letters or numbers.", ephemeral=True)
             return
         await interaction.response.defer()
-        if not await self.bot.hatch_pet(interaction.guild_id, new_pet(name, int(time.time()))):
+        if not await self.bot.hatch_pet(interaction.guild_id, new_pet(name, int(time.time()), species if species in SPECIES else None)):
             await interaction.followup.send("❌ Someone else just hatched the egg. Use `/pet` to see it.", ephemeral=True)
             return
         await self.post(interaction, await self.bot.db.async_get_pet(interaction.guild_id))

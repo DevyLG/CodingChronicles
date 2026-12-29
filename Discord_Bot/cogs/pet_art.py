@@ -4,6 +4,7 @@ Everything is drawn with plain Python on a grid of WIDTH x HEIGHT colors, so the
 """
 import functools
 import struct
+import zlib
 
 WIDTH, HEIGHT, SCALE = 80, 54, 6
 CENTER, GROUND = 40, 47
@@ -16,8 +17,27 @@ COLORS = {
     "sky": (0x6FB1F0, 0xE3F3FF, 0x3D6FC4),
     "grape": (0xA98BE8, 0xF0E4FF, 0x6B4DB8),
     "rose": (0xF29BB7, 0xFFEAF0, 0xD0587F),
+    "gold": (0xEBB457, 0xFFEFC9, 0xC07F2E),
+    "cream": (0xF1DDB4, 0xFFF9EA, 0xCFA873),
+    "raven": (0x3B4066, 0x5D6496, 0x272B49),
+    "dusk": (0x5B3F73, 0x86649F, 0x3E2952),
+    "fog": (0xA9AFC6, 0xDDE1EE, 0x737A9A),
+    "paper": (0xFBF6E9, 0xFFFFFF, 0xD0463F),
+    "ink": (0xE9ECF7, 0xFFFFFF, 0x3F5FA8),
+    "shadow": (0x3A3157, 0x6A5C99, 0x8E5BE0),
+    "blood": (0x43293D, 0x7C4562, 0xE0475B),
+    "granite": (0x6E7489, 0x9BA2B8, 0x474C60),
+    "onyx": (0x4A4560, 0x77709A, 0x2F2B42),
+    "oak": (0xA5683A, 0xE2B04A, 0x74452A),
+    "walnut": (0x6E4A6B, 0xE2B04A, 0x4B304C),
 }
-SPECIES = ("dragon", "fox", "cat", "axolotl")
+BRIGHT = ("ember", "mint", "sky", "grape", "rose")
+# Every kind of pet, and the colors it can have. The first one is used for its small picture
+SPECIES = {
+    "cat": ("sky", *BRIGHT), "fox": BRIGHT, "axolotl": ("rose", *BRIGHT), "dragon": ("mint", *BRIGHT),
+    "hound": ("gold", "cream"), "crow": ("raven", "dusk"), "squid": ("fog", "grape"), "figurine": ("paper", "ink"),
+    "serpent": ("shadow", "blood"), "steed": ("shadow", "blood"), "knight": ("granite", "onyx"), "mimic": ("oak", "walnut"),
+}
 MOODS = ("happy", "okay", "sad")
 # How big each stage is: (half the head's width, half its height, half the body's width, half its height)
 SIZES = ((8, 7, 5, 4), (10, 8, 7, 6), (11, 9, 9, 8), (13, 10, 11, 9), (13, 10, 12, 9))
@@ -168,93 +188,316 @@ HATS = {"party": party, "bow": bow, "beanie": beanie, "headset": headset, "wizar
 
 # --- The pet ---
 
-def draw_pet(species: str, color: str, stage: int, mood: str, hat: str | None, bob: int, blink: bool) -> Grid:
-    fur, belly, trim = COLORS[color]
-    head_w, head_h, body_w, body_h = SIZES[stage]
-    pet, x = Grid(), CENTER
-    body_y = GROUND - body_h
-    head_y = body_y - body_h - head_h + 4 + bob
-    top = head_y - head_h
+GOLD, RUBY, STEEL = 0xFFD257, 0xFF5468, 0xC9D2E3
 
-    # Behind the body
-    tail = x + body_w
-    if species == "dragon":
-        pet.triangle((tail - 3, GROUND - 4), (tail - 2, GROUND), (tail + 8, GROUND - 3), fur)
-        pet.triangle((tail + 6, GROUND - 6), (tail + 6, GROUND), (tail + 10, GROUND - 4), trim)
-        if stage >= 2:
-            reach = 4 + stage * 2
-            for side in (-1, 1):
-                edge = x + side * (body_w - 2)
-                pet.triangle((edge, body_y - 4), (edge, body_y + 3), (edge + side * reach, body_y - 7 + bob * 2), trim)
-    elif species == "fox":
-        pet.oval(tail + 3, GROUND - 6 + bob, 5, 3 + stage // 2, trim)
-        pet.oval(tail + 7, GROUND - 8 + bob, 2, 2, belly)
-    elif species == "cat":
-        pet.box(tail - 2, GROUND - 2, tail + 5, GROUND, trim)
-        pet.box(tail + 4, GROUND - 8 - stage + bob, tail + 6, GROUND - 1, trim)
-    else:
-        pet.triangle((tail - 3, GROUND - 7), (tail - 3, GROUND), (tail + 9, GROUND - 2 + bob), fur)
+class Body:
+    """Where everything goes on a pet of some size, and what it is drawn on."""
 
-    # Ears, horns and gills
-    for side in (-1, 1):
-        edge = x + side * head_w
-        if species == "dragon":
-            pet.triangle((x + side * 3, top + 2), (x + side * 7, top + 3), (x + side * (6 + stage // 2), top - 3 - stage // 2), belly)
-        elif species == "axolotl":
-            for drop in (-3, 1, 5):
-                pet.triangle((edge - side * 2, head_y + drop - 1), (edge - side * 2, head_y + drop + 1), (edge + side * 5, head_y + drop * 1.6 - 2), trim)
+    def __init__(self, color: str, stage: int, bob: int):
+        self.fur, self.belly, self.trim = COLORS[color]
+        self.stage, self.bob, self.x = stage, bob, CENTER
+        self.head_w, self.head_h, self.body_w, self.body_h = SIZES[stage]
+        self.body_y = GROUND - self.body_h
+        self.head_y = self.body_y - self.body_h - self.head_h + 4 + bob
+        self.top = self.head_y - self.head_h
+        self.tail = self.x + self.body_w
+        self.pet = Grid()
+
+    def torso(self):
+        self.pet.oval(self.x, self.body_y, self.body_w, self.body_h, self.fur)
+        self.pet.oval(self.x, self.body_y + 1, self.body_w - 3, self.body_h - 1, self.belly)
+        for side in (-1, 1):
+            self.pet.oval(self.x + side * (self.body_w - 3), GROUND, 3, 1, self.fur)
+
+    def add(self, part: Grid):
+        """Puts an outlined part on top."""
+        part.outline()
+        self.pet.cells.update(part.cells)
+
+    def head(self, muzzle=False):
+        """Closes the outline of what is there, and puts the head on it so that ears and horns grow out of it."""
+        self.pet.outline()
+        head = Grid()
+        head.oval(self.x, self.head_y, self.head_w, self.head_h, self.fur)
+        if muzzle:
+            head.oval(self.x, self.head_y + self.head_h - 3, self.head_w - 4, 3, self.belly)
+        head.outline()
+        self.pet.cells.update({
+            spot: shade for spot, shade in head.cells.items() if shade != OUTLINE or spot[1] > self.head_y or spot not in self.pet.cells
+        })
+
+    def face(self, mood: str, blink: bool, *, eyes=OUTLINE, mouth=OUTLINE, nose=False, eye_y=None, spread=None):
+        pet, x = self.pet, self.x
+        spread, y = spread or self.head_w // 2, self.head_y + 1 if eye_y is None else eye_y
+        for side in (-1, 1):
+            ex = x + side * spread
+            if blink:
+                pet.box(ex - 1, y + 1, ex + 1, y + 1, eyes)
+            elif mood == "sad":
+                pet.box(ex - 1, y, ex + 1, y + 2, eyes)
+                pet.box(ex - 1, y - 1, ex + 1, y - 1, self.trim)
+                pet.dot(ex, y, WHITE)
+            else:
+                pet.box(ex - 1, y - 1, ex + 1, y + 2, eyes)
+                pet.dot(ex - 1, y - 1, WHITE)
+            if mood == "happy":
+                pet.box(ex + side * 2 - 1, y + 3, ex + side * 2 + 1, y + 3, PINK)
+        if mood == "sad":
+            pet.box(x + spread, y + 4 + self.bob, x + spread, y + 5 + self.bob, 0x7FD4FF)
+        if mouth is None:
+            return
+        y += 4
+        if nose:
+            pet.box(x - 1, y - 2, x + 1, y - 2, mouth)
+        if mood == "sad":
+            pet.box(x - 1, y, x + 1, y, mouth)
+            sprinkle(pet, ((x - 2, y + 1), (x + 2, y + 1)), mouth)
         else:
-            tall = 5 if species == "fox" else 4
-            pet.triangle((x + side * 2, top + 1), (edge, top + 6), (edge - side, top - tall), trim)
-            pet.triangle((x + side * 5, top + 2), (edge - side, top + 4), (edge - side * 2, top - tall + 3), PINK)
+            sprinkle(pet, ((x - 2, y - 1), (x + 2, y - 1), (x - 1, y), (x + 1, y), (x, y)), mouth)
+            if mood == "happy":
+                pet.dot(x, y, PINK)
+                pet.dot(x, y + 1, mouth)
 
-    pet.oval(x, body_y, body_w, body_h, fur)
-    pet.oval(x, body_y + 1, body_w - 3, body_h - 1, belly)
+def dragon(b: Body, mood, blink):
+    pet, x, tail = b.pet, b.x, b.tail
+    pet.triangle((tail - 3, GROUND - 4), (tail - 2, GROUND), (tail + 8, GROUND - 3), b.fur)
+    pet.triangle((tail + 6, GROUND - 6), (tail + 6, GROUND), (tail + 10, GROUND - 4), b.trim)
     for side in (-1, 1):
-        pet.oval(x + side * (body_w - 3), GROUND, 3, 1, fur)
+        if b.stage >= 2:
+            edge = x + side * (b.body_w - 2)
+            pet.triangle((edge, b.body_y - 4), (edge, b.body_y + 3), (edge + side * (4 + b.stage * 2), b.body_y - 7 + b.bob * 2), b.trim)
+        pet.triangle((x + side * 3, b.top + 2), (x + side * 7, b.top + 3), (x + side * (6 + b.stage // 2), b.top - 3 - b.stage // 2), b.belly)
+    b.torso()
+    b.head()
+    b.face(mood, blink)
+
+def pointy_ears(b: Body, tall: int):
+    for side in (-1, 1):
+        edge = b.x + side * b.head_w
+        b.pet.triangle((b.x + side * 2, b.top + 1), (edge, b.top + 6), (edge - side, b.top - tall), b.trim)
+        b.pet.triangle((b.x + side * 5, b.top + 2), (edge - side, b.top + 4), (edge - side * 2, b.top - tall + 3), PINK)
+
+def fox(b: Body, mood, blink):
+    b.pet.oval(b.tail + 3, GROUND - 6 + b.bob, 5, 3 + b.stage // 2, b.trim)
+    b.pet.oval(b.tail + 7, GROUND - 8 + b.bob, 2, 2, b.belly)
+    pointy_ears(b, 5)
+    b.torso()
+    b.head(muzzle=True)
+    b.face(mood, blink, nose=True)
+
+def cat(b: Body, mood, blink):
+    b.pet.box(b.tail - 2, GROUND - 2, b.tail + 5, GROUND, b.trim)
+    b.pet.box(b.tail + 4, GROUND - 8 - b.stage + b.bob, b.tail + 6, GROUND - 1, b.trim)
+    pointy_ears(b, 4)
+    b.torso()
+    b.head(muzzle=True)
+    b.face(mood, blink, nose=True)
+
+def axolotl(b: Body, mood, blink):
+    b.pet.triangle((b.tail - 3, GROUND - 7), (b.tail - 3, GROUND), (b.tail + 9, GROUND - 2 + b.bob), b.fur)
+    for side in (-1, 1):
+        edge = b.x + side * b.head_w
+        for drop in (-3, 1, 5):
+            b.pet.triangle((edge - side * 2, b.head_y + drop - 1), (edge - side * 2, b.head_y + drop + 1), (edge + side * 5, b.head_y + drop * 1.6 - 2), b.trim)
+    b.torso()
+    b.head()
+    b.face(mood, blink)
+
+def hound(b: Body, mood, blink):
+    """A golden dog that knows more than it lets on."""
+    b.pet.triangle((b.tail - 3, GROUND - 6), (b.tail - 2, GROUND - 1), (b.tail + 8, GROUND - 11 + b.bob * 3), b.trim)
+    b.torso()
+    b.head(muzzle=True)
+    ears = Grid()
+    for side in (-1, 1):
+        ears.oval(b.x + side * b.head_w, b.head_y + 1, 2, b.head_h - 3, b.trim)
+    b.add(ears)
+    b.pet.oval(b.x, b.body_y - b.body_h + 5, b.body_w - 4, 0, 0x4F74C9)
+    b.pet.box(b.x, b.body_y - b.body_h + 6, b.x, b.body_y - b.body_h + 7, GOLD)
+    b.face(mood, blink, nose=True)
+
+def crow(b: Body, mood, blink):
+    """A crow with a monocle."""
+    pet, x = b.pet, b.x
+    for side in (-1, 1):
+        pet.triangle((x + side * (b.body_w - 3), b.body_y - 5), (x + side * (b.body_w - 3), b.body_y + 4), (x + side * (b.body_w + 6), b.body_y + 5 - b.bob * 4), b.trim)
+        pet.box(x + side * 3 - 1, GROUND - 1, x + side * 3 + 1, GROUND, GOLD)
+    for step in (-3, 0, 3):
+        pet.triangle((x + step - 2, b.top + 2), (x + step + 2, b.top + 2), (x + step + 2, b.top - 4), b.trim)
+    pet.oval(x, b.body_y - 1, b.body_w, b.body_h, b.fur)
+    pet.oval(x, b.body_y, b.body_w - 3, b.body_h - 1, b.belly)
+    b.head()
+    b.face(mood, blink, eyes=0xF4F1FF, mouth=None)
+    eye, y = b.head_w // 2, b.head_y + 1
+    for side in (-1, 1):  # Pupils
+        if not blink:
+            pet.box(x + side * eye, y, x + side * eye, y + 1, OUTLINE)
+    for step in range(-3, 4):
+        for spot in ((eye + step, -3), (eye + step, 4), (eye - 3, step), (eye + 3, step)):
+            if abs(step) < 3 or spot[1] == 3:
+                pet.dot(x + spot[0], y + spot[1], GOLD)
+    for step in range(5):  # Its chain
+        pet.dot(x + eye + 3 + step % 2, y + 4 + step, GOLD)
+    beak = Grid()
+    beak.triangle((x - 2, y + 2), (x + 2, y + 2), (x, y + (5 if mood == "sad" else 6)), GOLD)
+    b.add(beak)
+
+def squid(b: Body, mood, blink):
+    """Something with tentacles that lives in the gray fog."""
+    pet, x = b.pet, b.x
+    for number, place in enumerate((-1, -0.55, 0.55, 1, -0.2, 0.2)):
+        root, sway = x + place * b.body_w * 0.8, (1 if (number + b.bob) % 2 else -1)
+        for step in range(b.body_h + 4):
+            spot = root + place * step * 0.5 + (sway if step > b.body_h // 2 else 0)
+            pet.box(spot - 1, GROUND - b.body_h - 4 + step, spot + 1, GROUND - b.body_h - 4 + step, b.fur if number % 2 else b.trim)
+        pet.oval(root + place * (b.body_h + 4) * 0.5 + sway * 2, GROUND, 2, 1, b.fur if number % 2 else b.trim)
+    b.head_y += 3
+    b.top -= 2
+    pet.oval(x, b.head_y - 5, b.head_w - 2, b.head_h, b.fur)
+    b.head()
+    pet.oval(x - b.head_w // 2, b.head_y - b.head_h + 1, 2, 1, b.belly)
+    b.face(mood, blink, eyes=0x3B3557)
+    for number, (dx, dy) in enumerate(((-17, 3), (17, 0), (-14, -12), (15, -13))):  # Fog
+        mist = Grid()
+        mist.oval(x + dx * (0.7 + b.stage * 0.1) + (b.bob if number % 2 else -b.bob), b.head_y + dy, 4, 0, 0xEEF0F7)
+        pet.cells = mist.cells | pet.cells
+
+def figurine(b: Body, mood, blink):
+    """A paper doll that takes your bad luck for you."""
+    pet, x = b.pet, b.x
+    shoulder = b.body_y - b.body_h + 2
+    for side in (-1, 1):
+        pet.triangle((x, shoulder + 1), (x + side * (b.body_w + 5), b.body_y - 1 - b.bob * 3), (x + side * (b.body_w + 3), b.body_y + 4 - b.bob * 3), b.fur)
+    pet.triangle((x, shoulder - 5), (x - b.body_w - 2, GROUND), (x + b.body_w + 2, GROUND), b.fur)
+    pet.box(x - b.body_w + 4, b.body_y + 1, x + b.body_w - 4, b.body_y + 3, b.trim)
+    pet.box(x - 1, b.body_y + 4, x + 1, GROUND - 1, b.trim)
+    b.head()
+    hair = Grid()
+    hair.oval(x, b.head_y - 2, b.head_w, b.head_h - 1, 0x33304A)
+    face = Grid()
+    face.oval(x, b.head_y + 3, b.head_w - 2, b.head_h - 3, b.fur)
+    b.add(hair)
+    pet.cells.update(face.cells)
+    b.face(mood, blink)
+
+def serpent(b: Body, mood, blink):
+    """A snake made of shadow."""
+    pet, x = b.pet, b.x
+    coil = b.body_w + 4
+    pet.triangle((x + coil - 4, GROUND - 3), (x + coil - 4, GROUND + 1), (x + coil + 8, GROUND - 6 + b.bob * 2), b.trim)
     pet.outline()
+    for step in range(3):
+        ring = Grid()
+        ring.oval(x, GROUND - 2 - step * (b.body_h // 2), coil - step * 3, 3, b.fur)
+        ring.oval(x, GROUND - 1 - step * (b.body_h // 2), coil - 4 - step * 3, 1, b.belly)
+        b.add(ring)
+    neck = Grid()
+    neck.box(x - 3, b.head_y, x + 3, GROUND - b.body_h - 1, b.fur)
+    neck.box(x - 1, b.head_y, x + 1, GROUND - b.body_h - 1, b.belly)
+    b.add(neck)
+    hood = Grid()
+    hood.oval(x, b.head_y + 3, b.head_w + 4, b.head_h - 2, b.trim)
+    b.add(hood)
+    b.head()
+    b.face(mood, blink, eyes=0xC9A6FF if b.trim == COLORS["shadow"][2] else 0xFFB3BE, mouth=0xE9E1FF)
+    if not blink:
+        pet.box(x, b.head_y + 7, x, b.head_y + 9, RUBY)
+        sprinkle(pet, ((x - 1, b.head_y + 10), (x + 1, b.head_y + 10)), RUBY)
 
-    head = Grid()
-    head.oval(x, head_y, head_w, head_h, fur)
-    if species in ("fox", "cat"):
-        head.oval(x, head_y + head_h - 3, head_w - 4, 3, belly)
-    head.outline()
-    pet.cells.update({spot: shade for spot, shade in head.cells.items() if shade != OUTLINE or spot[1] > head_y or spot not in pet.cells})
-
-    # Face
-    eye = head_w // 2
+def steed(b: Body, mood, blink):
+    """A black horse that walks through dreams."""
+    pet, x = b.pet, b.x
+    for step in range(5):  # Its tail and mane burn
+        pet.triangle((b.tail - 3, GROUND - 9 + step), (b.tail - 1, GROUND - 5 + step), (b.tail + 6 + step % 2, GROUND - 12 + step * 3 + b.bob), b.trim)
+    for step in range(6):
+        side = -1 if step % 2 else 1
+        pet.triangle((x + side * 2, b.top + 2 + step), (x + side * (b.head_w - 1), b.top + 5 + step * 2), (x + side * (b.head_w + 2 + b.bob), b.top - 2 + step * 3), b.trim)
     for side in (-1, 1):
-        ex, ey = x + side * eye, head_y + 1
-        if blink:
-            pet.box(ex - 1, ey + 1, ex + 1, ey + 1, OUTLINE)
-        elif mood == "sad":
-            pet.box(ex - 1, ey, ex + 1, ey + 2, OUTLINE)
-            pet.box(ex - 1, ey - 1, ex + 1, ey - 1, trim)
-            pet.dot(ex, ey, WHITE)
-        else:
-            pet.box(ex - 1, ey - 1, ex + 1, ey + 2, OUTLINE)
-            pet.dot(ex - 1, ey - 1, WHITE)
-        if mood == "happy":
-            pet.box(ex + side * 2 - 1, ey + 4, ex + side * 2 + 1, ey + 4, PINK)
-    mouth = head_y + 5
-    if species in ("fox", "cat"):
-        pet.box(x - 1, mouth - 2, x + 1, mouth - 2, OUTLINE)
-    if mood == "sad":
-        pet.box(x - 1, mouth, x + 1, mouth, OUTLINE)
-        sprinkle(pet, ((x - 2, mouth + 1), (x + 2, mouth + 1)), OUTLINE)
-        pet.box(x + eye, head_y + 5 + bob, x + eye, head_y + 6 + bob, 0x7FD4FF)
-    else:
-        sprinkle(pet, ((x - 2, mouth - 1), (x + 2, mouth - 1), (x - 1, mouth), (x + 1, mouth), (x, mouth)), OUTLINE)
-        if mood == "happy":
-            pet.dot(x, mouth, PINK)
-            pet.dot(x, mouth + 1, OUTLINE)
+        pet.triangle((x + side * 3, b.top + 2), (x + side * 7, b.top + 3), (x + side * 7, b.top - 5), b.fur)
+    b.torso()
+    for side in (-1, 1):
+        pet.box(x + side * (b.body_w - 3) - 3, GROUND, x + side * (b.body_w - 3) + 3, GROUND + 1, STEEL)
+    b.head()
+    pet.triangle((x - 3, b.top + 1), (x + 3, b.top + 1), (x, b.top + 6), b.trim)
+    muzzle = Grid()
+    muzzle.oval(x, b.head_y + b.head_h - 2, b.head_w - 3, 3, b.belly)
+    b.add(muzzle)
+    sprinkle(pet, ((x - 3, b.head_y + b.head_h - 3), (x + 3, b.head_y + b.head_h - 3)), OUTLINE)
+    b.face(mood, blink, eyes=RUBY, mouth=None, eye_y=b.head_y - 1)
+    pet.box(x - 2, b.head_y + b.head_h - 1, x + 2, b.head_y + b.head_h - 1, OUTLINE)
 
+def knight(b: Body, mood, blink):
+    """A stone knight with ruby eyes."""
+    pet, x = b.pet, b.x
+    b.torso()
+    pet.box(x - b.body_w + 3, b.body_y, x + b.body_w - 3, b.body_y + 1, b.trim)
+    b.head()
+    helmet = Grid()
+    helmet.oval(x, b.head_y, b.head_w, b.head_h, b.fur)
+    helmet.box(x - 1, b.top - 3, x + 1, b.head_y - 2, b.belly)
+    b.add(helmet)
+    pet.box(x - b.head_w + 2, b.head_y, x + b.head_w - 2, b.head_y + 4, 0x1E1A2A)
+    for step in (-3, 0, 3):
+        pet.box(x + step, b.head_y + 6, x + step, b.head_y + b.head_h - 2, b.trim)
+    b.face("okay" if mood == "happy" else mood, blink, eyes=RUBY, mouth=None)
+    reach = b.body_w + 3
+    sword = Grid()
+    sword.box(x + reach, GROUND - 17 - b.stage * 2 + b.bob, x + reach + 1, GROUND - 5, STEEL)
+    sword.box(x + reach - 2, GROUND - 5, x + reach + 3, GROUND - 5, GOLD)
+    sword.box(x + reach, GROUND - 4, x + reach + 1, GROUND - 2, b.trim)
+    b.add(sword)
+    shield = Grid()
+    shield.box(x - reach - 4, GROUND - 11, x - reach + 3, GROUND - 6, b.trim)
+    shield.triangle((x - reach - 4, GROUND - 5), (x - reach + 3, GROUND - 5), (x - reach - 0.5, GROUND), b.trim)
+    shield.box(x - reach - 1, GROUND - 9, x - reach, GROUND - 4, GOLD)
+    b.add(shield)
+
+def mimic(b: Body, mood, blink):
+    """A treasure chest that bites."""
+    pet, x = b.pet, b.x
+    wide, tall = b.head_w + 4, b.body_h + 3
+    gap = 5 + b.stage // 2 + b.bob
+    lip = GROUND - tall
+    lid = lip - gap
+    b.top = lid - b.head_h
+    pet.box(x - wide + 1, lid, x + wide - 1, lip, 0x1E1A2A)  # The dark inside
+    pet.outline()
+    top = Grid()
+    top.oval(x, lid, wide, b.head_h, b.fur)
+    top.cells = {spot: shade for spot, shade in top.cells.items() if spot[1] <= lid}
+    top.box(x - wide, lid - 1, x + wide, lid, b.belly)
+    for side in (-1, 1):
+        top.box(x + side * (wide - 4) - 1, lid - b.head_h + 4, x + side * (wide - 4), lid, b.belly)
+    b.add(top)
+    chest = Grid()
+    chest.box(x - wide, lip, x + wide, GROUND, b.fur)
+    chest.box(x - wide, lip, x + wide, lip + 1, b.belly)
+    chest.box(x - wide, GROUND - 3, x + wide, GROUND - 3, b.trim)
+    b.add(chest)
+    b.face(mood, blink, eyes=0x2B1B22, mouth=None, eye_y=lid - 5, spread=wide // 2 - 1)
+    for step in range(-wide + 1, wide - 1, 4):
+        pet.triangle((step + x, lid + 1), (step + x + 2, lid + 1), (step + x + 1, lid + 2), WHITE)
+        pet.triangle((step + x, lip - 1), (step + x + 2, lip - 1), (step + x + 1, lip - 3), WHITE)
+    tongue = Grid()
+    tongue.box(x - 2, lip - 1, x + 2, lip + 4 + b.bob, RUBY)
+    if mood != "sad":
+        b.add(tongue)
+    else:
+        pet.box(x - 1, lip + 1, x + 1, lip + 4, 0x6B4A2A)
+
+def draw_pet(species: str, color: str, stage: int, mood: str, hat: str | None, bob: int, blink: bool) -> Grid:
+    body = Body(color, stage, bob)
+    PAINTERS[species](body, mood, blink)
     if hat:
         worn = Grid()
-        HATS[hat](worn, x, top, head_w)
-        worn.outline()
-        pet.cells.update(worn.cells)
-    return pet
+        HATS[hat](worn, body.x, body.top, body.head_w)
+        body.add(worn)
+    return body.pet
+
+PAINTERS = {
+    "cat": cat, "fox": fox, "axolotl": axolotl, "dragon": dragon, "hound": hound, "crow": crow,
+    "squid": squid, "figurine": figurine, "serpent": serpent, "steed": steed, "knight": knight, "mimic": mimic,
+}
 
 def draw_frame(species, color, stage, mood, hat, scene, bob, blink) -> list[list[int]]:
     picture = Grid()
@@ -344,3 +587,19 @@ def pet_picture(species: str, color: str, stage: int, mood: str, hat: str | None
     slow = 90 if mood == "sad" else 45
     beats = ((0, False, slow), (1, False, slow), (0, False, slow), (1, True, 18), (1, False, slow))
     return write_gif([(draw_frame(species, color, stage, mood, hat, scene, bob, blink), duration) for bob, blink, duration in beats])
+
+@functools.lru_cache(maxsize=None)
+def portrait(species: str) -> bytes:
+    """A small still picture without a background, as a PNG file."""
+    size, scale = 40, 3
+    cells = draw_pet(species, SPECIES[species][0], 1, "happy", None, 0, False).cells
+    rows = []
+    for y in range(size):
+        spots = [cells.get((x + CENTER - size // 2 + 2, y + GROUND + 3 - size)) for x in range(size)]
+        row = b"".join((b"\0\0\0\0" if spot is None else spot.to_bytes(3, "big") + b"\xff") * scale for spot in spots)
+        rows.append((b"\0" + row) * scale)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", size * scale, size * scale, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
