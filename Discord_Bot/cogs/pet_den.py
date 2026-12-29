@@ -1,8 +1,8 @@
-"""The rules of the den: an idle game that the server plays with its pet. Creatures move in and gather essence, also while everyone is away.
+"""The rules of the den: an idle game that someone plays with their pet. Creatures move in and gather essence, also while they are away.
 
 The den is a part of the pet's saved state (see cogs/pet.py), a dict with:
-essence, total (gathered since the last advance), rank, creatures: {creature: how many live here}, pats: {user ID: how often since the last
-advance}, found: [every creature that was ever called], finds: {user ID: how many they found first}, dry: {set: calls in a row without a new one}.
+essence, total (gathered since the last advance), rank, creatures: {creature: how many live here}, pats (how often, ever),
+found: [every creature that was ever called], dry: {set: calls in a row without a new one}.
 A set is written as "world:tier", like "fog:3".
 """
 import math
@@ -21,7 +21,7 @@ RARITY = {"common": (10, 1, "⚪"), "rare": (4, 3, "🔵"), "legendary": (1, 10,
 LUCKY_CALL = 12     # After this many calls in a row without something new, the next one is new
 
 FIND_SPEED, SET_SPEED = 0.01, 0.10  # Every creature found makes everything this much faster forever, and every full set
-FIND_COINS, SET_COINS = 25, 100     # Times the tier. For whoever found it, and for everyone who helped with a full set
+FIND_COINS, SET_COINS = 25, 100     # Times the tier
 
 RANKS = ("Sleeper", *(f"Sequence {number}" for number in range(9, -1, -1)))
 # (essence gathered, different creatures found) for each advance. Tried out with a simulation: the first takes about a day,
@@ -31,8 +31,8 @@ ADVANCES = (
 )
 FIRST_TIERS = 2     # How many tiers can be called from at the start. Each rank opens one more
 RANK_SPEED = 2      # Everything is this much faster with each rank
-RANK_COINS = 0.05   # And everyone earns this much more coins
-ADVANCE_COINS = 200 # Times the new rank, for everyone who patted the pet since the last advance
+RANK_COINS = 0.05   # And its owner earns this much more coins
+ADVANCE_COINS = 200 # Times the new rank
 # rank -> what the pet can wear or visit from then on. Names from cogs/pet_art.py
 REWARDS = {1: "tophat", 3: "fogpalace", 5: "halo", 7: "shadowrealm", 9: "eclipse", 10: "throne"}
 
@@ -41,7 +41,7 @@ OMEN_CHANCE, OMEN_SECONDS = 0.01, 1800
 SUFFIXES = ("", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp")
 
 def new_den() -> dict:
-    return {"essence": 0, "total": 0, "rank": 0, "creatures": {}, "pats": {}, "found": [], "finds": {}, "dry": {}}
+    return {"essence": 0, "total": 0, "rank": 0, "creatures": {}, "pats": 0, "found": [], "dry": {}}
 
 def short(number: float) -> str:
     """1234567 as 1.23M."""
@@ -80,10 +80,10 @@ def pat_value(den: dict, mood: str) -> float:
     """A pat stays useful, because it also brings some seconds of what the creatures gather."""
     return boost(den) + PAT_SECONDS * speed(den, mood)
 
-def pat(den: dict, mood: str, user_id: int) -> float | None:
+def pat(den: dict, mood: str) -> float | None:
     """Returns what an omen brought, if one came."""
     gain(den, pat_value(den, mood))
-    den["pats"][str(user_id)] = den["pats"].get(str(user_id), 0) + 1
+    den["pats"] += 1
     if random.random() >= OMEN_CHANCE:
         return None
     found = max(speed(den, mood) * OMEN_SECONDS, 50 * boost(den))
@@ -117,7 +117,7 @@ def draw(den: dict, world: str, tier: int) -> str:
     den["dry"][name] = 0 if key in missing or not missing else den["dry"].get(name, 0) + 1
     return key
 
-def call(den: dict, world: str, tier: int, count: int, user_id: int) -> tuple[list[str], list[str]]:
+def call(den: dict, world: str, tier: int, count: int) -> tuple[list[str], list[str]]:
     """Calls creatures into the den. Returns (all of them, the ones never seen before)."""
     if world not in WORLDS or not 1 <= tier <= known_tiers(den) or count not in (1, 10):
         raise ActionError("❌ The den can't reach that far yet.")
@@ -132,7 +132,6 @@ def call(den: dict, world: str, tier: int, count: int, user_id: int) -> tuple[li
         den["creatures"][key] = den["creatures"].get(key, 0) + 1
         if key not in den["found"]:
             den["found"].append(key)
-            den["finds"][str(user_id)] = den["finds"].get(str(user_id), 0) + 1
             new.append(key)
     return came, new
 
@@ -149,8 +148,8 @@ def can_advance(den: dict) -> bool:
     needed = goal(den)
     return needed is not None and den["total"] >= needed[0] and len(den["found"]) >= needed[1]
 
-def advance(den: dict, mood: str) -> list[int]:
-    """Starts over at the next rank, but keeps the collection. Returns who helped since the last one."""
+def advance(den: dict, mood: str):
+    """Starts over at the next rank, but keeps the collection."""
     if goal(den) is None:
         raise ActionError("❌ This is the highest rank there is.")
     if not can_advance(den):
@@ -158,6 +157,4 @@ def advance(den: dict, mood: str) -> list[int]:
         raise ActionError(f"❌ That takes {short(essence)} 🔮 gathered and {finds} different creatures found.")
     if mood != "happy":
         raise ActionError("💧 The ritual only works while the pet is happy. Take care of it first.")
-    helpers = [int(user_id) for user_id in den["pats"]]
-    den.update(essence=0, total=0, rank=den["rank"] + 1, creatures={}, pats={})
-    return helpers
+    den.update(essence=0, total=0, rank=den["rank"] + 1, creatures={})

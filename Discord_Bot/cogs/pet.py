@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs import pet_den
+from cogs.filter import find_blocked_words
 from cogs.live import ActionError
 from cogs.pet_art import pet_picture
 from cogs.pet_creatures import CREATURES, EGGS
@@ -17,7 +18,8 @@ log = logging.getLogger("bot.pet")
 
 NAME_LENGTH = 24
 NO_PINGS = discord.AllowedMentions.none()
-NO_PET = "🥚 This server has no pet yet. The server owner or a bot admin can hatch one with `/pet`."
+NO_PET = "🥚 You don't have a pet here yet. Hatch one with `/pet`!"
+OLD_CARD = "🥚 Everybody has their own pet now! Use `/pet` to hatch or see yours."
 
 # --- Rules ---
 # A pet is a dict that is saved as JSON:
@@ -32,7 +34,7 @@ NEEDS = {"food": ("🍖", 48, 3), "fun": ("🎾", 72, 1), "clean": ("🫧", 96, 
 STAGES = (("Baby", 0), ("Kid", 150), ("Teen", 600), ("Adult", 1500), ("Legend", 4000))
 FULL = 95           # A need this high can't be helped any further
 HAPPY, SAD = 70, 35 # Average of the needs
-HAPPY_BONUS = 1.25  # Everyone earns this much more while the pet is happy
+HAPPY_BONUS = 1.25  # Its owner earns this much more while the pet is happy
 
 # action -> (need, points, price, what happened)
 CARE = {
@@ -41,7 +43,7 @@ CARE = {
     "wash": ("clean", 40, 10, "gave {name} a bath"),
 }
 PLAY_WAIT = 2 * 3600
-FINDS = (5, 15)  # Coins someone finds while playing
+FINDS = (5, 15)  # Coins the owner finds while playing
 
 def new_pet(name: str, now: int, species: str = None) -> dict:
     """A surprise if no species is given."""
@@ -110,8 +112,8 @@ def add_xp(pet: dict, user_id: int, xp: float) -> str | None:
     pet["helpers"][str(user_id)] = pet["helpers"].get(str(user_id), 0) + round(xp)
     return STAGES[stage(pet)][0] if stage(pet) > before else None
 
-def care(pet: dict, wallet: dict, user_id: int, action: str, now: int) -> tuple[str, str | None]:
-    """Feeds, plays with or washes the pet. Returns (what happened, the new stage if it grew)."""
+def care(pet: dict, wallet: dict, user_id: int, action: str, now: int, mine: bool = True) -> tuple[str, str | None]:
+    """Feeds, plays with or washes a pet, also a friend's. Returns (what happened, the new stage if it grew)."""
     need, points, price, story = CARE[action]
     catch_up(pet, now)
     if action == "play":
@@ -125,6 +127,8 @@ def care(pet: dict, wallet: dict, user_id: int, action: str, now: int) -> tuple[
     told = f"You {story.format(name='**' + pet['name'] + '**')}"
     if action == "play":
         pet["played"][str(user_id)] = now
+        if not mine:
+            return f"🎾 {told}. It loved the visit!", grew
         found = with_bonus(pet, random.randint(*FINDS))
         wallet["coins"] += found
         return f"🎾 {told}, and it dug up {found} 🪙 for you!", grew
@@ -132,14 +136,14 @@ def care(pet: dict, wallet: dict, user_id: int, action: str, now: int) -> tuple[
 
 # --- The card ---
 
-def build_card(pet: dict) -> discord.ui.LayoutView:
+def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
     """The pet's message, except for its picture. Call catch_up() first."""
     # Imported here because polls loads after this file, and only its final copy knows the bar images
     from cogs.polls import draw_bar
     ui, feeling, index = discord.ui, mood(pet), stage(pet)
     look = {"happy": discord.Color.green(), "okay": discord.Color.gold(), "sad": discord.Color.red()}[feeling]
     card = ui.Container(accent_color=look)
-    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# {STAGES[index][0]} · {CREATURES[pet['species']].name} · hatched <t:{pet['born']}:R>"))
+    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# <@{owner_id}>'s pet · {STAGES[index][0]} · {CREATURES[pet['species']].name} · hatched <t:{pet['born']}:R>"))
     card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {CREATURES[pet['species']].name}, feeling {feeling}")))
 
     lines = [f"{emoji} **{need.title()}** · {pet['needs'][need]:.0f}%\n{draw_bar(pet['needs'][need] / 100, color)}" for need, (emoji, _, color) in NEEDS.items()]
@@ -153,13 +157,13 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
     card.add_item(ui.Separator())
 
     notes = {
-        "happy": f"💛 Happy! Everyone earns {HAPPY_BONUS - 1:.0%} more coins.",
-        "okay": "🙂 Doing okay. When it's happy, everyone earns more coins.",
+        "happy": f"💛 Happy! <@{owner_id}> earns {HAPPY_BONUS - 1:.0%} more coins.",
+        "okay": f"🙂 Doing okay. When it's happy, <@{owner_id}> earns more coins.",
         "sad": "💧 Sad. It needs some care.",
     }[feeling]
-    if pet["helpers"]:
-        best = max(pet["helpers"], key=pet["helpers"].get)
-        notes += f"\n-# Best friend: <@{best}> · seen <t:{pet['at']}:R>"
+    visitors = {user_id: xp for user_id, xp in pet["helpers"].items() if user_id != str(owner_id)}
+    best = f"Best visitor: <@{max(visitors, key=visitors.get)}>" if visitors else "Friends can visit and take care of it too"
+    notes += f"\n-# {best} · seen <t:{pet['at']}:R>"
     card.add_item(ui.TextDisplay(notes))
 
     row = ui.ActionRow()
@@ -168,31 +172,31 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
         price = CARE[action][2] if action in CARE else 0
         label = {"look": "Refresh"}.get(action, action.title()) + (f" ({price})" if price else "")
         style = discord.ButtonStyle.primary if action in CARE else discord.ButtonStyle.secondary
-        (row if action in CARE else more).add_item(PetButton(action, label=label, emoji=emoji, style=style))
+        (row if action in CARE else more).add_item(PetButton(action, owner_id, label=label, emoji=emoji, style=style))
     card.add_item(row)
     card.add_item(more)
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view
 
-async def draw(pet: dict) -> tuple[discord.ui.LayoutView, discord.File]:
+async def draw(pet: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
     picture = await asyncio.to_thread(pet_picture, pet["species"], pet["color"], stage(pet), mood(pet), pet["hat"], pet["scene"])
-    return build_card(pet), discord.File(io.BytesIO(picture), "pet.gif")
+    return build_card(pet, owner_id), discord.File(io.BytesIO(picture), "pet.gif")
 
-class PetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverpet:(?P<action>[a-z]+)"):
-    """Belongs to the server it is pressed in, so it keeps working on old cards and after a restart."""
+class PetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverpet:(?P<action>[a-z]+)(?::(?P<owner>\d+))?"):
+    """Knows whose pet it is for, so it keeps working after a restart. Cards from when a server shared one pet have no owner."""
 
-    def __init__(self, action: str, *, label: str = None, emoji=None, style=discord.ButtonStyle.secondary):
-        super().__init__(discord.ui.Button(label=label or action.title(), emoji=emoji, style=style, custom_id=f"serverpet:{action}"))
-        self.action = action
+    def __init__(self, action: str, owner_id: int | None, *, label: str = None, emoji=None, style=discord.ButtonStyle.secondary):
+        super().__init__(discord.ui.Button(label=label or action.title(), emoji=emoji, style=style, custom_id=f"serverpet:{action}" + (f":{owner_id}" if owner_id else "")))
+        self.action, self.owner_id = action, owner_id
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match):
-        return cls(match["action"])
+        return cls(match["action"], int(match["owner"]) if match["owner"] else None)
 
     async def callback(self, interaction: discord.Interaction):
         try:
-            await interaction.client.get_cog("PetCog").press(interaction, self.action)
+            await interaction.client.get_cog("PetCog").press(interaction, self.action, self.owner_id)
         except ActionError as e:
             await respond(interaction, str(e))
         except Exception as e:
@@ -205,11 +209,11 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
         self.cog = cog
         self.pet_name = discord.ui.TextInput(max_length=NAME_LENGTH, placeholder="Biscuit")
         self.species = discord.ui.Select(options=[
-            discord.SelectOption(label="Surprise us", value="surprise", emoji="🎲", default=True),
+            discord.SelectOption(label="Surprise me", value="surprise", emoji="🎲", default=True),
             *(discord.SelectOption(label=CREATURES[species].name, value=species) for species in EGGS)
         ])
         self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
-        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into 200 others once you find them in its den.", component=self.species))
+        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into 200 others once you find them in your den.", component=self.species))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")
@@ -221,36 +225,36 @@ def tidy_name(text: str) -> str:
 class PetCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
 
-    def lock(self, guild_id: int) -> asyncio.Lock:
-        """One per server, so cards are redrawn in the order people clicked."""
-        lock = self._locks.get(guild_id)
+    def lock(self, guild_id: int, owner_id: int) -> asyncio.Lock:
+        """One per pet, so its card is redrawn in the order people clicked."""
+        lock = self._locks.get((guild_id, owner_id))
         if lock is None:
-            lock = self._locks[guild_id] = asyncio.Lock()
+            lock = self._locks[guild_id, owner_id] = asyncio.Lock()
         return lock
 
-    async def press(self, interaction: discord.Interaction, action: str):
-        if interaction.guild_id not in self.bot.pet_guilds:
-            raise ActionError(NO_PET)
-        if action == "shop":
-            await self.bot.get_cog("EconomyCog").open_shop(interaction)
-            return
-        if action == "den":
-            await self.bot.get_cog("DenCog").open_den(interaction)
+    async def press(self, interaction: discord.Interaction, action: str, owner_id: int | None):
+        if (interaction.guild_id, owner_id) not in self.bot.pet_owners:
+            raise ActionError(OLD_CARD)
+        mine = interaction.user.id == owner_id
+        if action in ("shop", "den"):
+            if not mine:
+                raise ActionError(f"❌ That's someone else's. Use `/{action}` for your own.")
+            await (self.bot.get_cog("EconomyCog").open_shop if action == "shop" else self.bot.get_cog("DenCog").open_den)(interaction)
             return
         await interaction.response.defer()
         told = grew = None
-        async with self.lock(interaction.guild_id):
+        async with self.lock(interaction.guild_id, owner_id):
             now, user_id = int(time.time()), interaction.user.id
             if action in CARE:
                 def work(pet, wallet):
-                    return *care(pet, wallet, user_id, action, now), pet
-                told, grew, pet = await self.bot.db.async_visit_pet(interaction.guild_id, user_id, work)
+                    return *care(pet, wallet, user_id, action, now, mine), pet
+                told, grew, pet = await self.bot.db.async_visit_pet(interaction.guild_id, owner_id, work, user_id)
             else:
-                pet = await self.bot.db.async_get_pet(interaction.guild_id)
+                pet = await self.bot.db.async_get_pet(interaction.guild_id, owner_id)
                 catch_up(pet, now)
-            view, picture = await draw(pet)
+            view, picture = await draw(pet, owner_id)
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await interaction.followup.send(told, ephemeral=True)
@@ -260,43 +264,55 @@ class PetCog(commands.Cog):
     async def announce_growth(self, interaction: discord.Interaction, pet: dict, grew: str):
         await interaction.followup.send(f"🎉 Thanks to {interaction.user.mention}, **{pet['name']}** grew up! It's a **{grew}** now.", allowed_mentions=NO_PINGS)
 
-    async def post(self, interaction: discord.Interaction, pet: dict):
+    async def post(self, interaction: discord.Interaction, owner_id: int):
+        pet = await self.bot.db.async_get_pet(interaction.guild_id, owner_id)
         catch_up(pet, int(time.time()))
-        view, picture = await draw(pet)
+        view, picture = await draw(pet, owner_id)
         await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
 
+    def allowed_name(self, interaction: discord.Interaction, text: str) -> str:
+        name = tidy_name(text)
+        if not name or find_blocked_words(name, self.bot.blocked_words.get(interaction.guild_id, ())):
+            raise ActionError("❌ That name doesn't work here. Try another one.")
+        return name
+
     async def hatch(self, interaction: discord.Interaction, name: str, species: str = "surprise"):
-        name = tidy_name(name)
-        if not name:
-            await interaction.response.send_message("❌ That name doesn't work. Use some letters or numbers.", ephemeral=True)
+        try:
+            name = self.allowed_name(interaction, name)
+        except ActionError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
             return
         await interaction.response.defer()
-        if not await self.bot.hatch_pet(interaction.guild_id, new_pet(name, int(time.time()), species if species in EGGS else None)):
-            await interaction.followup.send("❌ Someone else just hatched the egg. Use `/pet` to see it.", ephemeral=True)
+        if not await self.bot.hatch_pet(interaction.guild_id, interaction.user.id, new_pet(name, int(time.time()), species if species in EGGS else None)):
+            await interaction.followup.send("❌ You already have a pet. Use `/pet` to see it.", ephemeral=True)
             return
-        await self.post(interaction, await self.bot.db.async_get_pet(interaction.guild_id))
+        await self.post(interaction, interaction.user.id)
 
-    @app_commands.command(name="pet", description="Shows the pet this server raises together. Staff hatch it the first time.")
-    @app_commands.describe(rename="A new name for it (staff only)")
+    @app_commands.command(name="pet", description="Shows your own pet, or hatches it the first time. You can visit your friends' pets too.")
+    @app_commands.describe(member="Whose pet to visit", rename="A new name for your pet")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-    async def pet(self, interaction: discord.Interaction, rename: app_commands.Range[str, 1, NAME_LENGTH] = None):
-        staff = self.bot.is_allowed(interaction)
-        if interaction.guild_id not in self.bot.pet_guilds:
-            if staff:
+    async def pet(self, interaction: discord.Interaction, member: discord.Member = None, rename: app_commands.Range[str, 1, NAME_LENGTH] = None):
+        guild_id, owner_id = interaction.guild_id, (member or interaction.user).id
+        mine = owner_id == interaction.user.id
+        if (guild_id, owner_id) not in self.bot.pet_owners:
+            if mine:
                 await interaction.response.send_modal(HatchModal(self))
             else:
-                await interaction.response.send_message(NO_PET, ephemeral=True)
+                await interaction.response.send_message(f"🥚 {member.mention} doesn't have a pet here yet.", ephemeral=True, allowed_mentions=NO_PINGS)
             return
-        if rename and not (staff and tidy_name(rename)):
-            await interaction.response.send_message("❌ That name doesn't work." if staff else "❌ Only the server owner and bot admins can rename it.", ephemeral=True)
-            return
+        if rename:
+            try:
+                if not mine and not self.bot.is_allowed(interaction):
+                    raise ActionError("❌ You can only rename your own pet.")
+                name = self.allowed_name(interaction, rename)
+            except ActionError as e:
+                await interaction.response.send_message(str(e), ephemeral=True)
+                return
         await interaction.response.defer()
         if rename:
-            def work(pet, wallet):
-                pet["name"] = tidy_name(rename)
-            await self.bot.db.async_visit_pet(interaction.guild_id, interaction.user.id, work)
-        await self.post(interaction, await self.bot.db.async_get_pet(interaction.guild_id))
+            await self.bot.db.async_visit_pet(guild_id, owner_id, lambda pet, wallet: pet.update(name=name))
+        await self.post(interaction, owner_id)
 
 async def setup(bot):
     bot.add_dynamic_items(PetButton)

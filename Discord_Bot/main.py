@@ -100,7 +100,7 @@ class MyBot(commands.Bot):
         self.reddit_mode_channels: set[int] = set()
         self.smash_or_pass_channels: set[int] = set()
         self.temp_generators: set[int] = set()
-        self.pet_guilds: set[int] = set()  # Servers with a pet. Coins are only earned there
+        self.pet_owners: set[tuple[int, int]] = set()  # {(server, user)}. Only they earn coins
 
         # Messages with a role menu, giveaway or poll, so other deletions don't need the database
         self.tracked_messages: set[int] = set()
@@ -243,10 +243,10 @@ class MyBot(commands.Bot):
             await self.db.async_remove_temp_generator(channel_id)
             self.temp_generators.discard(channel_id)
 
-    async def hatch_pet(self, guild_id: int, pet: dict) -> bool:
-        """Returns False if the server already has a pet."""
-        hatched = await self.db.async_create_pet(guild_id, pet)
-        self.pet_guilds.add(guild_id)
+    async def hatch_pet(self, guild_id: int, user_id: int, pet: dict) -> bool:
+        """Returns False if they already have a pet there."""
+        hatched = await self.db.async_create_pet(guild_id, user_id, pet)
+        self.pet_owners.add((guild_id, user_id))
         return hatched
 
     # --- Shared checks ---

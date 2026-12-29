@@ -19,7 +19,7 @@ MAX_ROLES = 25  # What fits in one of Discord's menus
 NO_PINGS = discord.AllowedMentions.none()
 
 # --- The shop ---
-# Hats and scenes are bought once for the whole server, and their names match cogs/pet_art.py.
+# Everybody buys hats and scenes for their own pet, and their names match cogs/pet_art.py.
 # The ones without a price are earned by advancing the den: see REWARDS in cogs/pet_den.py.
 # key -> (emoji, name, price, what it does)
 TREATS = {
@@ -155,7 +155,7 @@ class ShopView(SafeView):
         embed.add_field(name="Scenes", value=lines(SCENES))
         if self.roles:
             embed.add_field(name="Roles for you", value=truncate("\n".join(f"{role.mention} · {'✅' if role.id in self.owned_roles else f'{price:,} 🪙'}" for role, price in self.roles.items()), 1024), inline=False)
-        embed.set_footer(text="Hats and scenes are for the whole server. Anyone can switch them. The ones with a lock are earned in /den.")
+        embed.set_footer(text="Hats and scenes are yours to keep. The ones with a lock are earned in /den.")
         return embed
 
     async def pick(self, interaction: discord.Interaction):
@@ -189,31 +189,33 @@ class EconomyCog(commands.Cog):
         self.voice_loop.cancel()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.guild_id in self.bot.pet_guilds:
+        """Only what is for a pet needs one."""
+        if interaction.command.name not in ("daily", "shop") or (interaction.guild_id, interaction.user.id) in self.bot.pet_owners:
             return True
         await respond(interaction, pets.NO_PET)
         return False
 
-    async def coins_for(self, guild_id: int, coins: int) -> int:
-        pet = await self.bot.db.async_get_pet(guild_id)
-        pets.catch_up(pet, int(time.time()))
-        return pets.with_bonus(pet, coins)
+    async def earn(self, guild_id: int, user_id: int, coins: int):
+        def work(pet, wallet):
+            pets.catch_up(pet, int(time.time()))
+            wallet["coins"] += pets.with_bonus(pet, coins)
+        await self.bot.db.async_visit_pet(guild_id, user_id, work)
 
     # --- Earning ---
 
     async def earn_from_chat(self, message: discord.Message):
         """Called by the checkpoint for messages that no filter removed."""
-        if message.guild.id not in self.bot.pet_guilds or message.author.bot or message.is_system():
-            return
         key, now = (message.guild.id, message.author.id), time.monotonic()
+        if key not in self.bot.pet_owners or message.is_system():
+            return
         if now - self.chatted.get(key, -CHAT_WAIT) < CHAT_WAIT:
             return
         self.chatted[key] = now
-        await self.bot.db.async_add_coins(message.guild.id, [message.author.id], await self.coins_for(message.guild.id, CHAT_COINS))
+        await self.earn(*key, CHAT_COINS)
 
     @tasks.loop(minutes=VOICE_MINUTES)
     async def voice_loop(self):
-        for guild_id in list(self.bot.pet_guilds):
+        for guild_id in {guild_id for guild_id, _ in self.bot.pet_owners}:
             try:
                 await self.earn_from_voice(self.bot.get_guild(guild_id))
             except Exception:
@@ -223,8 +225,9 @@ class EconomyCog(commands.Cog):
         if not guild:
             return
         people = {user_id for channel in guild.voice_channels if channel != guild.afk_channel for user_id in people_talking(channel)}
-        if people:
-            await self.bot.db.async_add_coins(guild.id, people, await self.coins_for(guild.id, VOICE_COINS))
+        for user_id in people:
+            if (guild.id, user_id) in self.bot.pet_owners:
+                await self.earn(guild.id, user_id, VOICE_COINS)
 
     @voice_loop.before_loop
     async def before_voice_loop(self):
@@ -266,7 +269,7 @@ class EconomyCog(commands.Cog):
             ))
         embed.add_field(name="How to earn", inline=False, value=(
             f"Chatting: {CHAT_COINS} a minute\nVoice chat with others: {VOICE_COINS} every {VOICE_MINUTES} minutes\n"
-            f"Playing with the pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%}, and each rank of the den {pet_den.RANK_COINS:.0%}"
+            f"Playing with your pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%}, and each rank of the den {pet_den.RANK_COINS:.0%}"
         ))
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -284,7 +287,7 @@ class EconomyCog(commands.Cog):
         else:
             await interaction.followup.send("❌ You don't have that many coins. `/wallet` shows how many you have.", ephemeral=True)
 
-    @app_commands.command(name="shop", description="Spend coins on treats, hats and scenes for the pet, or roles for you.")
+    @app_commands.command(name="shop", description="Spend coins on treats, hats and scenes for your pet, or roles for you.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def shop(self, interaction: discord.Interaction):
@@ -296,7 +299,7 @@ class EconomyCog(commands.Cog):
 
     async def show_shop(self, interaction: discord.Interaction, note: str = None, picked: str = None):
         guild, db = interaction.guild, self.bot.db
-        pet = await db.async_get_pet(guild.id)
+        pet = await db.async_get_pet(guild.id, interaction.user.id)
         coins = (await db.async_get_wallet(guild.id, interaction.user.id))["coins"]
         view = ShopView(self, guild, pet, coins, await db.async_get_shop_roles(guild.id), {role.id for role in interaction.user.roles}, picked)
         await interaction.edit_original_response(embed=view.embed(note), view=view)
@@ -305,10 +308,10 @@ class EconomyCog(commands.Cog):
         user_id = interaction.user.id
 
         def work(pet, wallet):
-            # Someone else may have bought or changed it while this shop was open
+            # It may have been bought or changed in another shop that was open
             using = key in (pet["hat"], pet["scene"])
             if key not in TREATS and (offered == "Take it off") != (key in HATS and using):
-                raise ActionError("🔄 Someone just changed that. Have another look.")
+                raise ActionError("🔄 You just changed that. Have another look.")
             return *buy(pet, wallet, user_id, key, int(time.time())), pet
         told, grew, pet = await self.bot.db.async_visit_pet(interaction.guild_id, user_id, work)
         if grew:
