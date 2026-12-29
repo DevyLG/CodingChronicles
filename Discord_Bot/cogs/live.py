@@ -9,12 +9,20 @@ import logging
 import time
 import weakref
 import discord
-from cogs.utils import explain_error, respond
+from cogs.utils import SafeView, explain_error, respond
 
 log = logging.getLogger("bot.live")
 
 class ActionError(Exception):
     """A message to show the user instead of applying their action. Nothing is saved."""
+
+class ActionView(SafeView):
+    """For private screens and questions: shows the message of an ActionError."""
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        if isinstance(error, ActionError):
+            await respond(interaction, str(error))
+        else:
+            await super().on_error(interaction, error, item)
 
 class LiveMessage:
     table = ""             # Its table, listed in LIVE_TABLES in db_manager.py

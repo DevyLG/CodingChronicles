@@ -2,6 +2,7 @@
 
 Everything is drawn with plain Python on a grid of WIDTH x HEIGHT colors, so the bot needs no image library.
 """
+import colorsys
 import functools
 import struct
 import zlib
@@ -253,8 +254,9 @@ class Body:
     """Where everything goes on a pet of some size, and what it is drawn on. Painters may move head_y, top and the like for what follows."""
 
     def __init__(self, color: str, stage: int, bob: int, mood: str, blink: bool, parts: tuple):
-        self.fur, self.belly, self.trim = COLORS[color]
-        self.eyes = GLOW.get(color, OUTLINE)
+        self.fur, self.belly, self.trim = shades(color)
+        self.shiny = color.endswith("*")
+        self.eyes = GLOW.get(color.rstrip("*"), OUTLINE)
         self.stage, self.bob, self.x, self.mood, self.blink, self.parts = stage, bob, CENTER, mood, blink, parts
         self.head_w, self.head_h, self.body_w, self.body_h = SIZES[stage]
         self.body_y = GROUND - self.body_h
@@ -455,7 +457,7 @@ def figurine(b: Body):
     """A paper doll."""
     pet, x = b.pet, b.x
     shoulder = b.body_y - b.body_h + 2
-    pale = 0xFFF1E0 if b.eyes != OUTLINE or b.fur in (COLORS["ember"][0], COLORS["grape"][0], COLORS["gold"][0]) else b.fur
+    pale = 0xFFF1E0 if b.eyes != OUTLINE or b.shiny or b.fur in (COLORS["ember"][0], COLORS["grape"][0], COLORS["gold"][0]) else b.fur
     for side in (-1, 1):
         pet.triangle((x, shoulder + 1), (x + side * (b.body_w + 5), b.body_y - 1 - b.bob * 3), (x + side * (b.body_w + 3), b.body_y + 4 - b.bob * 3), b.fur)
     pet.triangle((x, shoulder - 5), (x - b.body_w - 2, GROUND), (x + b.body_w + 2, GROUND), b.fur)
@@ -1235,8 +1237,17 @@ def draw_pet(species: str, color: str, stage: int, mood: str, hat: str | None, b
         body.add(worn)
     return body.pet
 
-def with_aura(pet: Grid, stage: int, bob: int) -> Grid:
-    """What the last stages have around them: a champion glows in blue, and a mythic pet burns in gold."""
+def with_aura(pet: Grid, color: str, stage: int, bob: int) -> Grid:
+    """What the last stages have around them: a champion glows in blue, and a mythic pet burns in gold. Shiny pets sparkle at any age."""
+    if color.endswith("*"):
+        spots = list(pet.cells)
+        left, right, top = min(x for x, _ in spots), max(x for x, _ in spots), min(y for _, y in spots)
+        for number, (across, down) in enumerate(((0, 3), (1, 8), (0.08, 26), (0.95, 27), (-0.06, 14), (0.9, 0))):
+            if number % 2 == bob:
+                x, y = round(left + (right - left) * across), top + down
+                pet.box(x - 2, y, x + 2, y, 0xFFF7D1)
+                pet.box(x, y - 2, x, y + 2, 0xFFF7D1)
+                pet.box(x - 1, y - 1, x + 1, y + 1, WHITE)
     if stage < CHAMPION:
         return pet
     aura, spots = Grid(), pet.cells
@@ -1264,12 +1275,22 @@ def with_aura(pet: Grid, stage: int, bob: int) -> Grid:
     aura.cells |= spots
     return aura
 
+def shades(color: str) -> tuple[int, int, int]:
+    """(fur, belly, ears and tail). A shiny pet, with a * behind its color, has them turned around the color wheel."""
+    if not color.endswith("*"):
+        return COLORS[color]
+
+    def turn(shade: int) -> int:
+        hue, light, strong = colorsys.rgb_to_hls(*(part / 255 for part in shade.to_bytes(3, "big")))
+        return int.from_bytes(bytes(round(part * 255) for part in colorsys.hls_to_rgb((hue + 0.45) % 1, min(0.9, light + 0.05), max(strong, 0.55))), "big")
+    return tuple(map(turn, COLORS[color[:-1]]))
+
 def draw_frame(species, color, stage, mood, hat, scene, bob, blink) -> list[list[int]]:
     picture = Grid()
     SCENES[scene](picture)
     shadow = SIZES[stage][2] + 5
     picture.oval(CENTER, GROUND + 2, shadow, 1, SHADOWS[scene])
-    picture.cells.update(with_aura(draw_pet(species, color, stage, mood, hat, bob, blink), stage, bob).cells)
+    picture.cells.update(with_aura(draw_pet(species, color, stage, mood, hat, bob, blink), color, stage, bob).cells)
     return [[picture.cells.get((x, y), OUTLINE) for x in range(WIDTH)] for y in range(HEIGHT)]
 
 # --- Writing the GIF ---
@@ -1494,7 +1515,7 @@ def team_picture(world: int, team: tuple[tuple[str, str, int], ...], mood: str, 
             middle = round(WIDE * (places[number] + 0.5) / count)
             size = min(2 if number == 0 else 1, stage)  # There is no room for the biggest ones
             pet = draw_pet(species, color, size, mood if number == 0 else "happy", hat if number == 0 else None, (beat + number) % 2, False)
-            pet = with_aura(pet, stage, beat)
+            pet = with_aura(pet, color, stage, beat)
             drop = 3 if number == 0 else 0
             picture.oval(middle, GROUND + 1 + drop, SIZES[size][2] + 4, 1, OUTLINE)
             for (x, y), shade in pet.cells.items():
@@ -1542,7 +1563,46 @@ def portrait(species: str) -> bytes:
         row = b"".join((b"\0\0\0\0" if spot is None else spot.to_bytes(3, "big") + b"\xff") * scale for spot in spots)
         rows.append((b"\0" + row) * scale)
 
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    header = struct.pack(">IIBBBBB", size * scale, size * scale, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
+    return write_png(size * scale, size * scale, b"".join(rows), 6)
+
+def write_png(width: int, height: int, rows: bytes, kind: int) -> bytes:
+    """kind is 6 for colors that can be see-through, or 2 for normal ones. Every row starts with a 0."""
+    def chunk(name: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, kind, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+
+@functools.lru_cache(maxsize=32)
+def book_page(pets: tuple[tuple[str, str | None], ...]) -> bytes:
+    """A page of the collection book, as a PNG file. pets: (species, color), without a color for the ones that are missing."""
+    across, size, scale, page = 8, 40, 2, Grid()
+    down = -(-len(pets) // across)
+    for number, (species, color) in enumerate(pets):
+        left, top = number % across * size, number // across * size
+        page.box(left + 1, top + 1, left + size - 2, top + size - 2, 0x3A4570 if color else 0x26283A)
+        for (x, y), shade in draw_pet(species, color or CREATURES[species].colors[0], 0, "happy", None, 0, False).cells.items():
+            x, y = x + left - CENTER + size // 2, y + top - GROUND + size - 5
+            if left < x < left + size - 1 and top < y < top + size - 1:
+                page.dot(x, y, shade if color else 0x14151F)
+    rows = []
+    for y in range(down * size):
+        rows.append((b"\0" + b"".join(page.cells.get((x, y), 0x1B1D2B).to_bytes(3, "big") * scale for x in range(across * size))) * scale)
+    return write_png(across * size * scale, down * size * scale, b"".join(rows), 2)
+
+def battle_picture(left: tuple[str, str, int], right: tuple[str, str, int], world: int) -> bytes:
+    """Two main pets facing each other, as an animated GIF. Each is (species, color, stage)."""
+    frames = []
+    for beat in range(2):
+        picture = Grid()
+        BACKDROPS[world - 1](picture)
+        for side, (species, color, stage) in ((-1, left), (1, right)):
+            middle = WIDE // 2 + side * (38 - beat * 3)
+            pet = with_aura(draw_pet(species, color, stage, "happy", None, beat, False), color, stage, beat)
+            picture.oval(middle, GROUND + 2, SIZES[stage][2] + 4, 1, OUTLINE)
+            for (x, y), shade in pet.cells.items():
+                picture.dot(middle - side * (x - CENTER), y + 1, shade)
+        for number in range(8):  # Sparks where they meet
+            if number % 2 == beat:
+                picture.box(WIDE // 2 + (number * 7) % 9 - 4, 16 + number * 3, WIDE // 2 + (number * 7) % 9 - 3, 17 + number * 3, 0xFFE066)
+        frames.append(([[picture.cells.get((x, y), OUTLINE) for x in range(WIDE)] for y in range(HEIGHT)], 45))
+    return write_gif(frames, 4)

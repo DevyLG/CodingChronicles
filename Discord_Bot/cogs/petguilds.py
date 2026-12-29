@@ -4,10 +4,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs import pet as pets
-from cogs import pet_adventure
+from cogs import pet_adventure, pet_play
 from cogs.filter import find_blocked_words
 from cogs.live import ActionError
 from cogs.pet_boss import GUILD_SIZE
+from cogs.pet_rewards import coins_for, next_week
 from cogs.utils import explain_error, respond, shown_name
 
 log = logging.getLogger("bot.petguilds")
@@ -81,6 +82,9 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
             rank = pet_adventure.RANKS[state["rank"]] if state else ""
             lines.append(f"{'👑' if user_id == guild['leader'] else '🐾'} {shown_name(self.bot, user_id)} · {rank} · ⚔️ {strength:,}")
         embed = discord.Embed(title=f"🤝 {discord.utils.escape_markdown(guild['name'])}", color=discord.Color.teal(), description="\n".join(lines))
+        level = pet_play.guild_level(guild["xp"])
+        higher = f" · {guild['xp']:,} of {pet_play.GUILD_LEVELS[level]:,} XP" if level < len(pet_play.GUILD_LEVELS) else ""
+        embed.description = f"⭐ **Level {level}**{higher} · everybody is {pet_adventure.GUILD_SPEED * (level - 1):.0%} faster\n\n" + embed.description
         embed.set_footer(text=f"{len(lines)} of {GUILD_SIZE} people · {total:,} strength together" + (" · Two or more of you have to fight the boss to win" if len(lines) < 2 else ""))
         await interaction.followup.send(embed=embed, allowed_mentions=NO_PINGS)
 
@@ -116,6 +120,45 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
             view=view, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member])
         )
 
+    async def set_level(self, members: list[int], level: int):
+        """Everybody's pets know the level, so their speed can be worked out without looking up the guild."""
+        def work(states, wallet):
+            for state in states.values():
+                pets.catch_up(state, int(time.time()))  # What they collected so far was at the old speed
+                state["guild"] = level
+        await self.bot.db.async_visit_pets(members, work)
+
+    @app_commands.command(name="quests", description="This week's quests for your whole guild, and your rewards for them.")
+    async def quests(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        guild, db, now = await self.mine(interaction), self.bot.db, int(time.time())
+        week = pet_play.this_week(now)
+        states = [state for user_id in guild["members"] if (state := await db.async_get_pet(user_id))]
+        found = pet_play.guild_quests(guild["id"], week, states)
+        done = [place for place, (_, goal, count) in enumerate(found) if count >= goal]
+        for place in done:
+            await db.async_finish_guild_quest(guild["id"], week, place, pet_play.GUILD_XP)
+
+        def work(state, wallet):
+            pets.catch_up(state, now)
+            return pet_play.guild_pay(state, wallet, week, done), state
+        paid, state = await db.async_visit_pet(interaction.user.id, work)
+        before, level = pet_play.guild_level(guild["xp"]), pet_play.guild_level((await self.mine(interaction))["xp"])
+        if level != before or level != state["guild"]:
+            await self.set_level(guild["members"], level)
+        from cogs.polls import draw_bar  # See build_card() in cogs/pet.py
+        lines = [
+            f"{'✅' if place in done else '▫️'} {pet_play.GUILD_QUESTS[kind][0].format(f'{goal:,}')} · **{min(count, goal):,}** of {goal:,}\n{draw_bar(min(1, count / goal), 0)}"
+            for place, (kind, goal, count) in enumerate(found)
+        ]
+        embed = discord.Embed(title=f"📜 {discord.utils.escape_markdown(guild['name'])}'s quests", color=discord.Color.teal(), description="\n".join(lines))
+        embed.add_field(name="For each quest", value=f"📦 A crate and {pet_play.GUILD_COINS} 🪙 for everyone who helped this week, and {pet_play.GUILD_XP} XP for the guild. Use this command again to get yours. New quests come <t:{next_week(now)}:R>.")
+        if paid:
+            embed.add_field(name="🎉 You got", value=f"{paid} 📦 and {coins_for(state, pet_play.GUILD_COINS) * paid:,} 🪙", inline=False)
+        if level > before:
+            embed.add_field(name="⭐ Guild level up!", value=f"{shown(guild['name'])} is level {level} now. Everybody is {pet_adventure.GUILD_SPEED * (level - 1):.0%} faster.", inline=False)
+        await interaction.followup.send(embed=embed, allowed_mentions=NO_PINGS)
+
     async def accept(self, interaction: discord.Interaction, guild: int, user_id: int):
         if interaction.user.id != user_id:
             raise ActionError("❌ This invitation is for someone else.")
@@ -127,6 +170,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
                 "full": "❌ This guild is full now."
             }[problem])
         joined = await self.bot.db.async_get_pet_guild(user_id=user_id)
+        await self.set_level([user_id], pet_play.guild_level(joined["xp"]))
         await interaction.edit_original_response(content=f"🤝 {interaction.user.mention} joined {shown(joined['name'])}!", view=None, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="leave", description="Leaves your guild. If you lead it, the person who joined first takes over.")
@@ -134,6 +178,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
         await interaction.response.defer(ephemeral=True)
         guild = await self.mine(interaction)
         await self.bot.db.async_leave_pet_guild(guild["id"], interaction.user.id)
+        await self.set_level([interaction.user.id], 0)
         await interaction.followup.send(f"👋 You left {shown(guild['name'])}." + (" It's gone now, because nobody was left." if len(guild["members"]) == 1 else ""), ephemeral=True)
 
     @app_commands.command(name="kick", description="Removes someone from the guild you lead.")
@@ -144,6 +189,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
         if member.id == interaction.user.id or member.id not in guild["members"]:
             raise ActionError("❌ Pick someone else from your guild.")
         await self.bot.db.async_leave_pet_guild(guild["id"], member.id)
+        await self.set_level([member.id], 0)
         await interaction.followup.send(f"👋 {member.mention} isn't in {shown(guild['name'])} anymore.", ephemeral=True, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="rename", description="Renames the guild you lead.")

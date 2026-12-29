@@ -8,6 +8,7 @@ from cogs.economy import HATS, SCENES
 from cogs.live import ActionError
 from cogs.logs import log_mod_action
 from cogs.pet_creatures import CREATURES
+from cogs.pet_play import find_creature
 from cogs.utils import SafeView, check_is_dev
 
 NO_PINGS = discord.AllowedMentions.none()
@@ -15,21 +16,13 @@ NOBODY = "nothing"  # Takes a hat off
 Level = app_commands.Range[int, 1, rules.MAX_LEVEL]
 Stars = app_commands.Range[int, 0, rules.MAX_STARS]
 
-def find_creature(text: str) -> str:
-    """Discord sends the key of what was picked from the list, but people can also type a name themselves."""
-    wanted = text.strip().lower()
-    for key, creature in CREATURES.items():
-        if wanted in (key, creature.name.lower()):
-            return key
-    raise ActionError("❌ I don't know that pet. Pick one from the list that shows up while you type.")
-
 def check_color(key: str, color: str | None):
     if color and color not in CREATURES[key].colors:
         raise ActionError(f"❌ {CREATURES[key].name} comes in {', '.join(CREATURES[key].colors)}.")
 
 def describe(state: dict, key: str) -> str:
     level, stars, _ = state["pets"][key]
-    return f"**{CREATURES[key].name}** (level {level} {rules.STAGES[rules.stage(state, key)][0]}{', ' + '⭐' * stars if stars else ''})"
+    return f"**{CREATURES[key].name}** (level {level} {rules.STAGES[rules.stage(state, key)][0]}{', ' + '⭐' * stars if stars else ''}{', 💫 shiny' if rules.is_shiny(state, key) else ''})"
 
 class ResetView(SafeView):
     def __init__(self, cog: "PetAdminCog", member: discord.abc.User):
@@ -90,10 +83,10 @@ class PetAdminCog(commands.Cog):
     # --- Commands ---
 
     @petadmin.command(name="give", description="Gives someone a pet. If they have none yet, it becomes their first one.")
-    @app_commands.describe(member="Who gets it", pet="Type a part of its name", level="Its level, 1 if you leave it out", stars="Its stars, 0 if you leave it out", color="Its color, random if you leave it out")
+    @app_commands.describe(member="Who gets it", pet="Type a part of its name", level="Its level, 1 if you leave it out", stars="Its stars, 0 if you leave it out", color="Its color, random if you leave it out", shiny="Whether it's shiny")
     @app_commands.autocomplete(pet=every_pet, color=its_colors)
     @check_is_dev()
-    async def give(self, interaction: discord.Interaction, member: discord.User, pet: str, level: Level = 1, stars: Stars = 0, color: str = None):
+    async def give(self, interaction: discord.Interaction, member: discord.User, pet: str, level: Level = 1, stars: Stars = 0, color: str = None, shiny: bool = False):
         key = find_creature(pet)
         check_color(key, color)
         if member.bot:
@@ -104,9 +97,11 @@ class PetAdminCog(commands.Cog):
             if key in state["pets"]:
                 raise ActionError(f"❌ {member.mention} already has {describe(state, key)}. Change it with `/petadmin edit`.")
             rules.receive(state, key, level, stars, color)
+            rules.make_shiny(state, key, shiny)
             return describe(state, key)
         first = pets.new_pet(CREATURES[key].name[:pets.NAME_LENGTH], int(time.time()), key)
         rules.receive(first, key, level, stars, color)
+        rules.make_shiny(first, key, shiny)
         if member.id not in self.bot.pet_owners and await self.bot.hatch_pet(member.id, first):
             given, where = describe(first, key), "It's their first pet! See it with `/pet`."
         else:
@@ -116,7 +111,7 @@ class PetAdminCog(commands.Cog):
 
     @petadmin.command(name="edit", description="Changes someone's pet: its level, stars, color and more.")
     @app_commands.describe(
-        member="Whose pet", pet="Which one. Their main pet if you leave it out", level="Its new level. Its stage follows", stars="Its new stars", color="Its new color",
+        member="Whose pet", pet="Which one. Their main pet if you leave it out", level="Its new level. Its stage follows", stars="Its new stars", color="Its new color", shiny="Whether it's shiny",
         main="Makes it their main pet", name="A new name for their main pet", hat="What their main pet wears", scene="Where their main pet lives"
     )
     @app_commands.autocomplete(pet=their_pets, color=its_colors)
@@ -126,8 +121,8 @@ class PetAdminCog(commands.Cog):
     )
     @check_is_dev()
     async def edit(self, interaction: discord.Interaction, member: discord.User, pet: str = None, level: Level = None, stars: Stars = None, color: str = None,
-                   main: bool = False, name: app_commands.Range[str, 1, pets.NAME_LENGTH] = None, hat: str = None, scene: str = None):
-        if (level, stars, color, name, hat, scene) == (None,) * 6 and not main:
+                   shiny: bool = None, main: bool = False, name: app_commands.Range[str, 1, pets.NAME_LENGTH] = None, hat: str = None, scene: str = None):
+        if (level, stars, color, shiny, name, hat, scene) == (None,) * 7 and not main:
             raise ActionError("❌ Pick what to change too, like `level` or `stars`.")
         chosen = find_creature(pet) if pet else None
         if name:
@@ -140,6 +135,8 @@ class PetAdminCog(commands.Cog):
                 raise ActionError(f"❌ {member.mention} doesn't have {CREATURES[key].name}. Give it with `/petadmin give`.")
             check_color(key, color)
             rules.edit(state, key, level, stars, color)
+            if shiny is not None:
+                rules.make_shiny(state, key, shiny)
             if main:
                 rules.lead(state, key)
             if name:

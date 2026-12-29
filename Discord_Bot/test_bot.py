@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import adventure, announcements, antispam, autoroles, boss, checkpoint, crates, economy, giveaways, leaderboard, luck, pet, pet_adventure, pet_art, pet_boss, pet_creatures, pet_rewards, players, polls, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import adventure, announcements, antispam, autoroles, boss, checkpoint, crates, economy, giveaways, leaderboard, luck, pet, pet_adventure, pet_art, pet_boss, pet_creatures, pet_play, pet_rewards, players, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -2437,12 +2437,16 @@ def test_eggs_bring_someone_new_after_bad_luck_and_repeats_give_stars(monkeypatc
     monkeypatch.setattr(pet_adventure.random, "choices", lambda pool, weights: [pool[0]])  # The worst luck there is
     p, count = make_pet(eggs={"1": 200}), 0
     first = pet_creatures.SETS["fog", 1][0]
-    assert [pet_adventure.hatch(p, 1)[1] for _ in range(3)] == ["new", "star", "star"] and p["pets"][first][:2] == [1, 2]
+    assert [pet_adventure.hatch(p, 1)[1] for _ in range(3)] == ["new", "copy", "copy"] and p["pets"][first][:2] == [1, 0] and p["copies"] == {first: 2}
     while not all(pet_adventure.full_set(p, group, 1) for group in pet_creatures.WORLDS):
         pet_adventure.hatch(p, 1)
         count += 1
-    assert count <= 30 * (pet_adventure.LUCKY_EGG + 1) and p["pets"][first][1] == pet_adventure.MAX_STARS
-    assert pet_adventure.hatch(p, 1)[1] == "spare" and p["materials"]["1"] >= pet_adventure.SPARE
+    assert count <= 30 * (pet_adventure.LUCKY_EGG + 1) and p["copies"][first] > pet_adventure.MAX_STARS
+    assert pet_adventure.fuse_all(p) >= pet_adventure.MAX_STARS and p["pets"][first][1] == pet_adventure.MAX_STARS
+    with pytest.raises(pet_adventure.ActionError, match="all 5"):
+        pet_adventure.fuse(p, first)
+    left = p["copies"][first]
+    assert pet_adventure.release(p, first) == left * pet_adventure.SPARE == p["materials"]["1"] and first not in p["copies"]
     with pytest.raises(pet_adventure.ActionError):
         pet_adventure.hatch(p, 2)
 
@@ -2532,7 +2536,7 @@ def test_going_on_adventures_from_the_card(tmp_path, monkeypatch):
         await asyncio.gather(*(screen.press("unload", friend) for _ in range(2)))
         assert (await screen.state())["materials"]["1"] in (200, 220)
         hatched = (await screen.press("eggs", friend)).followup.send.call_args.args[0]
-        assert "Seer Hound" in hatched and "New!" in hatched and "One more star" in hatched and await screen.coins(friend) == pet_adventure.FIND_COINS
+        assert "Seer Hound" in hatched and "New!" in hatched and "Fuse it for a star" in hatched and await screen.coins(friend) == pet_adventure.FIND_COINS
         assert "No eggs" in (await screen.press("eggs", friend)).followup.send.call_args.args[0]
         assert "costs 40" in (await screen.press("bag", friend)).followup.send.call_args.args[0]
         await screen.bot.db.async_add_coins([friend.id], 40)
@@ -2966,9 +2970,9 @@ def test_guilds_from_the_first_member_to_the_last(tmp_path):
             interaction.guild_id = GUILD
             if error:
                 with pytest.raises(adventure.ActionError, match=error):
-                    await getattr(cog, action).callback(cog, interaction, *options)
+                    await getattr(cog, name).callback(cog, interaction, *options)
             else:
-                await getattr(cog, action).callback(cog, interaction, *options)
+                await getattr(cog, name).callback(cog, interaction, *options)
             return interaction.followup.send.call_args
         await screen.bot.add_to("blocked_words", GUILD, "badword")
         await run("create", friend, "badword", error="name doesn't work")
@@ -3080,3 +3084,283 @@ def test_creature_pictures_are_uploaded_only_once(monkeypatch):
     asyncio.run(adventure.upload_creature_emojis(bot))
     asyncio.run(adventure.upload_creature_emojis(bot))
     assert len(on_discord) == len(adventure.creature_emojis) == bot.create_application_emoji.await_count == 305
+
+# --- Trading, battles, trips, games and guild quests ---
+
+def ready(**changes):
+    """A pet that is up to date."""
+    p = make_pet(needs=dict(HAPPY_NEEDS)) | changes
+    pet.catch_up(p, NOW)
+    return p
+
+def test_shiny_pets_look_different_and_stay_shiny(monkeypatch):
+    normal, shiny = (pet_art.pet_picture("oni_tiger", color, 2, "happy", None, "night") for color in ("oni", "oni*"))
+    assert normal != shiny and all(pet_art.shades(color + "*") != pet_art.shades(color) for color in pet_art.COLORS)
+    p = ready(eggs={"1": 3})
+    monkeypatch.setattr(pet_adventure.random, "choices", lambda pool, weights: ["seer_hound"])
+    monkeypatch.setattr(pet_adventure.random, "random", lambda: 0.5)
+    assert pet_adventure.hatch(p, 1) == ("seer_hound", "new", False) and not pet_adventure.is_shiny(p, "seer_hound")
+    before = pet_adventure.fight(p, "seer_hound")
+    monkeypatch.setattr(pet_adventure.random, "random", lambda: 0.001)
+    assert pet_adventure.hatch(p, 1) == ("seer_hound", "copy", True) and pet_adventure.is_shiny(p, "seer_hound")
+    assert pet_adventure.fight(p, "seer_hound") == pytest.approx(before * 1.1)
+    pet_adventure.hatch(p, 1)
+    assert p["pets"]["seer_hound"][2].count("*") == 1
+    pet_adventure.edit(p, "seer_hound", color="cream")
+    assert p["pets"]["seer_hound"][2] == "cream*"
+
+def test_a_porter_unloads_only_so_often_until_the_owner_is_back():
+    p, idle = ready(porter=2), ready()
+    for one in (p, idle):
+        pet.catch_up(one, NOW + 20 * 86400)
+    room = pet_adventure.capacity(p)
+    assert idle["materials"] == {} and p["carried"] == 2 and p["materials"]["1"] >= 2 * room and p["trip"]["bag"] == pet_adventure.capacity(p)
+    pet_adventure.unload_by_hand(p)
+    assert p["carried"] == 0
+    for _ in range(3):
+        pet_adventure.upgrade_porter(p)
+    with pytest.raises(pet_adventure.ActionError):
+        pet_adventure.upgrade_porter(p)
+
+def test_trades_need_extra_pets_and_a_player_who_came_that_far():
+    a, b, names = ready(copies={"seer_hound": 2, "the_fool": 1}), ready(copies={"bone_rat": 1}), ("A", "B")
+    pet_play.trade(a, b, "seer_hound", "bone_rat", names, NOW)
+    assert a["copies"] == {"seer_hound": 1, "the_fool": 1} and "bone_rat" in a["pets"] and "seer_hound" in b["pets"] and b["copies"] == {}
+    pet_play.trade(a, b, "seer_hound", None, names, NOW)
+    assert b["copies"] == {"seer_hound": 1} and len(b["pets"]) == 2
+    for give, text in (("the_fool", "hasn't been that far"), ("seer_hound", "no extra")):
+        with pytest.raises(pet.ActionError, match=text):
+            pet_play.trade(a, b, give, None, names, NOW)
+    a["copies"] = {"seer_hound": 9}
+    for _ in range(3):
+        pet_play.trade(a, b, "seer_hound", None, names, NOW)
+    with pytest.raises(pet.ActionError, match="5 times today"):
+        pet_play.trade(a, b, "seer_hound", None, names, NOW)
+    pet_play.trade(a, b, "seer_hound", None, names, NOW + 86400)
+
+def test_fishing_pays_little_and_has_a_daily_limit():
+    random.seed(3)
+    totals = {}
+    for waits in range(pet_play.MAX_PULL + 1):
+        p, w = ready(), purse()
+        p["trip"]["world"] = 5
+        for day in range(300):
+            for _ in range(pet_play.BAIT):
+                pet_play.cast(p, NOW + day * 86400)
+                if all(pet_play.wait_longer(p, NOW + day * 86400) for _ in range(waits)):
+                    pet_play.reel_in(p, w, NOW + day * 86400)
+        totals[waits] = w["coins"] / 300
+    assert all(60 < coins < 300 for coins in totals.values()), totals
+    with pytest.raises(pet.ActionError, match="bait"):
+        pet_play.cast(p, NOW + 299 * 86400)
+    assert len(pet_play.FISH) == 40 and len(p["fishing"]["caught"]) == 4 and p["crates"]["golden"] == 1
+    with pytest.raises(pet.ActionError, match="Nothing"):
+        pet_play.reel_in(p, w, NOW + 300 * 86400)
+
+def test_there_is_a_good_puzzle_every_day():
+    for day in range(1500):
+        question, answers, right = pet_play.puzzle(f"day {day}")
+        assert question and len(set(answers)) == 4 and 0 <= right < 4 and all(1 <= len(text) <= 80 for text in answers)
+    p, w = ready(), purse()
+    for day, coins in enumerate((60, 70, 80)):
+        now = NOW + day * 86400
+        today = pet_rewards.today(now)
+        assert pet_play.answer(p, w, today, pet_play.puzzle(today)[2], now)[2] == coins
+        with pytest.raises(pet.ActionError, match="already"):
+            pet_play.answer(p, w, today, 0, now)
+    later = NOW + 5 * 86400
+    today = pet_rewards.today(later)
+    assert pet_play.answer(p, w, today, pet_play.puzzle(today)[2], later)[2] == 60  # Days were missed
+    today = pet_rewards.today(later + 86400)
+    assert pet_play.answer(p, w, today, (pet_play.puzzle(today)[2] + 1) % 4, later + 86400)[::2] == (False, 0) and p["puzzle"]["streak"] == 0
+    with pytest.raises(pet.ActionError, match="another day"):
+        pet_play.answer(p, w, today, 0, later + 2 * 86400)
+
+def test_the_dungeon_gets_harder_and_can_be_left_in_time():
+    random.seed(5)
+    def climb(state, door="fight", stop=None):
+        w, now = purse(), NOW
+        pet_play.enter(state, now)
+        while run := state["dungeon"]["run"]:
+            pet_play.step(state, w, "leave" if stop and run["floor"] >= stop else door, now)
+        return state["dungeon"]["best"], w["coins"]
+    weak = [climb(ready())[0] for _ in range(50)]
+    strong = [climb(ready(pets=owns("alley_cat", *pet_creatures.SETS["fog", 5], level=60), species="alley_cat", team=pet_creatures.SETS["fog", 5][:4], rank=5))[0] for _ in range(50)]
+    assert max(weak) < sum(strong) / 50 < 40 and min(weak) >= 1
+    p = ready()
+    assert climb(p, stop=3)[1] > 0
+    climb(p, "mystery")
+    with pytest.raises(pet.ActionError, match="closed"):
+        pet_play.enter(p, NOW)
+    with pytest.raises(pet.ActionError, match="over"):
+        pet_play.step(p, purse(), "fight", NOW)
+
+def test_battles_favor_the_stronger_team_but_not_always():
+    random.seed(6)
+    weak, strong = ready(), ready(pets=owns("alley_cat", level=40))
+    wins = [pet_play.battle(weak, strong)[0] for _ in range(400)]
+    assert 0.7 < sum(wins) / 400 < 1 and max(len(pet_play.battle(weak, strong)[1]) for _ in range(100)) < 40
+    assert 0.4 < sum(pet_play.battle(weak, ready())[0] for _ in range(1000)) / 1000 < 0.6
+    assert [pet_play.battle_result(weak, True, NOW) for _ in range(6)] == [25] * 5 + [0] and weak["battles"]["won"] == 6
+
+def test_guild_quests_count_everyone_and_pay_once():
+    a, b, idle = ready(), ready(), ready()
+    week = pet_play.this_week(NOW)
+    kind, goal, count = pet_play.guild_quests(3, week, [a, b, idle])[0]
+    assert count == 0 and goal == pet_play.GUILD_QUESTS[kind][1] * 3
+    pet_adventure.count(a, kind, goal - 1)
+    pet_adventure.count(b, kind)
+    assert pet_play.guild_quests(3, week, [a, b, idle])[0] == (kind, goal, goal)
+    w = purse()
+    assert [pet_play.guild_pay(state, w, week, [0]) for state in (a, a, b, idle)] == [1, 0, 1, 0] and w["coins"] == 200 and a["crates"] == {"crate": 1}
+    pet_adventure.count(a | {"at": NOW + 8 * 86400}, kind)
+    assert [pet_play.guild_level(xp) for xp in (0, 199, 200, 5400, 99999)] == [1, 1, 2, 10, 10]
+    source = "".join(open(os.path.join("cogs", name), encoding="utf-8").read() for name in ("pet.py", "pet_adventure.py", "pet_rewards.py", "pet_play.py"))
+    assert all(re.search(rf'count\(\w+, "{kind}"', source) for kind in pet_play.GUILD_QUESTS)
+    slow = pet_adventure.rate(b)
+    assert pet_adventure.rate(b | {"guild": 10}) == pytest.approx(slow * 1.18)
+
+def answer_of(interaction):
+    return str(interaction.edit_original_response.call_args or "") + str(interaction.followup.send.call_args or "")
+
+def test_two_friends_trade_fight_and_travel_on_discord(tmp_path, monkeypatch):
+    async def play(screen, owner, friend):
+        await screen.hatch(owner)
+        db, clock = screen.bot.db, Obj(now=int(time.time()))
+        monkeypatch.setattr(time, "time", lambda: clock.now)
+        await screen.set(copies={"seer_hound": 3})
+        await db.async_add_coins([owner.id], 100)
+
+        async def ask(name, *options):
+            await screen.use(name, friend, *options)
+            return screen.shop.view
+
+        async def press(button, who):
+            interaction = screen.person(who)
+            interaction.response.is_done.return_value = True
+            view = button.view
+            try:
+                await button.callback(interaction)
+            except pet.ActionError as error:
+                await view.on_error(interaction, error, button)
+            return interaction
+        view = await ask("trade", owner, "seer_hound", None, 60)
+        assert "for <@10>" in answer_of(await press(view.accept, friend))  # The one who asks can't say yes
+        await asyncio.gather(press(view.accept, owner), press(view.accept, owner))
+        assert (await screen.coins(friend), await screen.coins(owner)) == (60, 40) and "seer_hound" in (await db.async_get_pet(10))["pets"] and (await screen.state())["copies"] == {"seer_hound": 2}
+        assert "costs 60" in answer_of(await press((await ask("trade", owner, "Seer Hound", None, 60)).accept, owner))
+        await press((await ask("trade", owner, "seer_hound")).refuse, friend)
+        for wrong in (("trade", owner, "the_fool"), ("trade", friend, "seer_hound"), ("battle", make_member(screen.guild, 12)), ("coop",)):
+            with pytest.raises(pet.ActionError):
+                await screen.use(wrong[0], friend, *wrong[1:])
+
+        coins = await screen.coins(friend) + await screen.coins(owner)
+        fought = await press((await ask("battle", owner)).accept, owner)
+        shown = fought.edit_original_response.call_args.kwargs
+        assert "Winner" in str(shown["embed"].to_dict()) and shown["attachments"][0].filename == "battle.gif" and len(shown["embed"].description) < 4096
+        assert await screen.coins(friend) + await screen.coins(owner) == coins + 35
+
+        await press((await ask("coop", owner)).accept, owner)
+        with pytest.raises(pet.ActionError, match="trip to finish"):
+            await ask("coop", owner)
+        assert "You're on a trip" in str((await screen.use("coop", friend)).followup.send.call_args)
+        clock.now += 4 * 3600
+        for person in (friend, owner):
+            await screen.use("coop", person)
+            for text in ("back from the trip", "no trip"):
+                assert text in answer_of(await press(screen.shop.view.collect, person))
+        assert (await screen.state())["eggs"]["1"] >= 1
+        with pytest.raises(pet.ActionError, match="another trip"):
+            await ask("coop", owner)
+    with_pet(tmp_path, play)
+
+def test_playing_the_games_on_discord(tmp_path):
+    async def play(screen, owner, friend):
+        random.seed(8)
+        await screen.bot.db.async_add_coins([friend.id], 5000)
+        await screen.use("fish", friend)
+        assert "Not caught yet" in str(screen.shop.embed.to_dict())
+        await screen.click(friend, "Better rod")
+        for _ in range(8):
+            await screen.click(friend, "Cast")
+            if "got away" not in await screen.click(friend, "Wait"):
+                assert "You caught" in await screen.click(friend, "Reel")
+        kept = (await screen.state())["fishing"]
+        assert kept["casts"] == 8 and kept["rod"] == 1 and kept["caught"]
+
+        await screen.use("dungeon", friend)
+        await screen.click(friend, "Go in")
+        assert "floor 1" in screen.shop.embed.title and "looks" in str(screen.shop.embed.to_dict())
+        await screen.click(friend, "Take the mystery")
+        await screen.click(friend, "Fight")
+        assert "You get **" in await screen.click(friend, "Leave") and "1 left" in screen.shop.view.children[0].label
+
+        await screen.use("puzzle", friend)
+        right = pet_play.puzzle(pet_rewards.today(int(time.time())))[2]
+        await screen.shop.view.children[right].callback(screen.person(friend))
+        assert "solved today's" in screen.public[-1]
+        with pytest.raises(pet.ActionError, match="already answered"):
+            await screen.use("puzzle", friend)
+    with_pet(tmp_path, play)
+
+def test_the_book_the_profile_and_the_guide(tmp_path):
+    async def play(screen, owner, friend):
+        sent = {}
+
+        async def look(name, *options):
+            sent[name] = (await screen.use(name, friend, *options)).followup.send.call_args.kwargs
+            return str(sent[name]["embed"].to_dict())
+        await screen.set(pets=owns("alley_cat", *pet_creatures.SETS["fog", 1]) | {"the_fool": [100, 5, "grape*"]}, battles={"won": 12})
+        book = await look("collection")
+        assert "All found" in book and "Missing: ⚪ Shadow Serpent" in book and "1 shiny" in book
+        assert sent["collection"]["file"].fp.read().startswith(b"\x89PNG")
+        assert max(map(len, (field.value for field in sent["collection"]["embed"].fields))) <= 1024
+        profile = await look("profile")
+        assert "The Fool" in profile and "Lucky star" in profile and "Mythic" in profile and "12 battles won" in profile and "Champion" in profile
+        with pytest.raises(pet.ActionError):
+            await look("profile", owner)
+        opened = (await screen.use("petguide", friend)).response.send_message.call_args.kwargs
+        for _ in range(5):
+            interaction = screen.person(friend)
+            await opened["view"].next.callback(interaction)
+            opened = interaction.response.edit_message.call_args.kwargs
+        assert "With friends" in opened["embed"].title and opened["view"].next.disabled
+        await screen.press("adventure", friend)
+        assert "costs 1,000" in (await screen.press("porter", friend)).followup.send.call_args.args[0]
+        await screen.bot.db.async_add_coins([friend.id], 1000)
+        assert "up to **1** time " in (await screen.press("porter", friend)).followup.send.call_args.args[0] and "Better porter" in screen.text()
+        await screen.set(copies={"seer_hound": 2, "the_fool": 1})
+        await screen.press("pets", friend)
+        assert "**2** stars" in await screen.click(friend, "Fuse everything")
+        await screen.choose(friend, "places", "pick_place", "10")
+        await screen.choose(friend, "pets", "pick_pet", "the_fool")
+        assert "Shiny!" in screen.shop.embed.description and "run off happily" in await screen.click(friend, "Let 1 extra")
+    with_pet(tmp_path, play)
+
+def test_guild_quests_on_discord_raise_the_level(tmp_path):
+    async def play(screen, owner, friend):
+        db, cog = screen.bot.db, screen.bot.get_cog("guild")
+        await screen.hatch(owner)
+        await db.async_add_coins([friend.id], 200)
+        await db.async_create_pet_guild("Night Owls", friend.id, 200, 1)
+        guild = await db.async_get_pet_guild(user_id=friend.id)
+        await db.async_invite_to_pet_guild(guild["id"], owner.id, int(time.time()))
+        await db.async_join_pet_guild(guild["id"], owner.id, 5, int(time.time()), 60)
+
+        def work_hard(state, wallet):
+            pet.catch_up(state, int(time.time()))
+            for kind in pet_play.GUILD_QUESTS:
+                pet_adventure.count(state, kind, 500)
+        await db.async_visit_pet(friend.id, work_hard)
+        for person, text in ((friend, "level 2 now"), (friend, "In the meantime"), (owner, None)):
+            interaction = screen.person(person)
+            await cog.quests.callback(cog, interaction)
+            shown = str(interaction.followup.send.call_args.kwargs["embed"].to_dict())
+            assert ("You got" in shown) == (text == "level 2 now") and (text != "level 2 now" or text in shown)
+        guild = await db.async_get_pet_guild(user_id=friend.id)
+        assert guild["xp"] == 300 and [(await db.async_get_pet(member))["guild"] for member in guild["members"]] == [2, 2]
+        assert await screen.coins(friend) == 300 and (await screen.state())["crates"] == {"crate": 3}
+        interaction = screen.person(owner)
+        await cog.leave.callback(cog, interaction)
+        assert (await db.async_get_pet(owner.id))["guild"] == 0
+    with_pet(tmp_path, play)

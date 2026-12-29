@@ -4,7 +4,8 @@ These are a part of the pet's saved state too (see cogs/pet.py), these keys of t
 explored: when the owner last explored, event: the one that waits for a choice (or None), rallied: when the team boost started,
 boosts: {what is boosted: until when}, boosters: {kind: how many wait to be used}, crates: {kind: how many wait to be opened},
 quests: {day, week, daily: [[kind, goal, done, paid]], weekly: the same for one}, bought: the last day a crate was bought in the shop,
-gifts: [day, crates that others gave that day], bets: [day, coins that were lost that day in cogs/luck.py].
+gifts: [day, crates that others gave that day], bets: [day, coins that were lost that day in cogs/luck.py],
+week: {id: the week, did: {kind: how often}, paid: [guild quests they were paid for]}. The keys of the games are explained in cogs/pet_play.py.
 """
 import random
 import time
@@ -41,7 +42,8 @@ DAILY_COUNT, DAILY_REWARD, WEEKLY_REWARD = 3, 40, 300
 
 def fill_in(state: dict):
     """Adds what a pet from an older version doesn't have yet, and brings it up to date."""
-    fresh = {"explored": 0, "event": None, "rallied": 0, "boosts": {}, "boosters": {}, "crates": {}, "quests": {}, "bought": "", "gifts": ["", 0], "bets": ["", 0]}
+    fresh = {"explored": 0, "event": None, "rallied": 0, "boosts": {}, "boosters": {}, "crates": {}, "quests": {}, "bought": "", "gifts": ["", 0], "bets": ["", 0], "week": {},
+             "copies": {}, "porter": 0, "carried": 0, "guild": 0, "trades": ["", 0], "fishing": {}, "puzzle": {}, "dungeon": {}, "battles": {}, "coop": None}
     for key, value in fresh.items():
         state.setdefault(key, value)
     rules.rescale(state)

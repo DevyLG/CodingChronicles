@@ -4,7 +4,10 @@ An adventure is a part of the pet's saved state (see cogs/pet.py), these keys of
 pets: {creature: [level, stars, color]} of everyone who lives with the owner, team: [who goes along with the main pet],
 trip: {world, bag (materials collected so far), egg (0 to 1, how close the next egg is)}, open: the highest world, bag_level,
 materials: {world: how many}, eggs: {world: how many}, dry: {world: eggs in a row without a new pet}, rank,
-grown: {creature: the stage it had when its owner last started over}, scale: how many levels there were when this was saved.
+grown: {creature: the stage it had when its owner last started over}, scale: how many levels there were when this was saved,
+copies: {creature: how many extra ones hatched, for a star or a trade}, porter: how many full backpacks are carried home by themselves,
+carried: how many were since the owner last unloaded, guild: the level of their pet guild (0 without one).
+A shiny pet has a * behind its color.
 Worlds are text in these dicts, because JSON has no number keys.
 """
 import math
@@ -52,7 +55,10 @@ BAG, BAG_STEP = 360, 120
 BAG_COST, BAG_GROWTH, MAX_BAG = 40, 1.2, 30
 EGG_HOURS = 3
 LUCKY_EGG = 4           # After this many eggs in a row without someone new, the next one has someone new
-SPARE = 25              # Materials for an egg with a pet that has all its stars
+SPARE = 25              # Materials for letting an extra pet go
+SHINY_CHANCE, SHINY_BONUS = 0.01, 0.10  # For every egg. A shiny pet is this much stronger
+PORTER_PRICES = (1_000, 2_500, 6_000, 12_000, 25_000)  # Each one carries one more full backpack home while the owner is away
+GUILD_SPEED = 0.02      # Everything is this much faster for each guild level after the first
 MOOD_SPEED = {"happy": 1.25, "okay": 1, "sad": 0.6}
 FIND_COINS, SET_COINS = 10, 100  # Times the world
 BOOSTS = {"loot": 2, "speed": 2, "luck": 2, "rally": 1.5}  # While they last. How to get them is in cogs/pet_rewards.py
@@ -212,6 +218,12 @@ def stage(state: dict, key: str) -> int:
     level = state["pets"].get(key, (1,))[0]
     return max(state.get("grown", {}).get(key, 0), max(index for index, (_, needed) in enumerate(STAGES) if level >= needed))
 
+def is_shiny(state: dict, key: str) -> bool:
+    return str(state["pets"][key][2]).endswith("*")
+
+def make_shiny(state: dict, key: str, shiny: bool = True):
+    state["pets"][key][2] = str(state["pets"][key][2]).rstrip("*") + "*" * shiny
+
 def home(key: str) -> int:
     """The world whose materials it needs. The four starters live in the first one."""
     return max(1, CREATURES[key].tier)
@@ -221,7 +233,8 @@ def home(key: str) -> int:
 def new_adventure(species: str) -> dict:
     return {
         "pets": {species: [1, 0, random.choice(CREATURES[species].colors)]}, "team": [], "trip": {"world": 1, "bag": 0, "egg": 0}, "open": 1,
-        "bag_level": 0, "materials": {}, "eggs": {}, "dry": {}, "rank": 0, "grown": {}, "scale": MAX_LEVEL
+        "bag_level": 0, "materials": {}, "eggs": {}, "dry": {}, "rank": 0, "grown": {}, "scale": MAX_LEVEL,
+        "copies": {}, "porter": 0, "carried": 0, "guild": 0
     }
 
 def rescale(state: dict):
@@ -260,6 +273,11 @@ def count(state: dict, kind: str, amount: int = 1):
     for quest in (*quests["daily"], quests["weekly"]):
         if quest and quest[0] == kind:
             quest[2] += amount
+    # And for the guild's quests, which add up what everyone in it did this week
+    week = time.strftime("%G-%V", time.localtime(state["at"]))
+    if state.get("week", {}).get("id") != week:
+        state["week"] = {"id": week, "did": {}, "paid": []}
+    state["week"]["did"][kind] = state["week"]["did"].get(kind, 0) + amount
 
 HAPPY, SAD = 70, 35 # Average of the main pet's needs
 
@@ -291,7 +309,7 @@ def bonuses(state: dict, full: float = 0) -> dict[str, float]:
 def fight(state: dict, key: str) -> float:
     """How strong one pet is by itself."""
     creature, (level, stars, _) = CREATURES[key], state["pets"][key]
-    return STRENGTH * TIER_STRENGTH ** (home(key) - 1) * RARITY[creature.rarity][1] * LEVEL_STRENGTH ** (level - 1) * (1 + STAR_STRENGTH * stars) * (1 + STAGE_BONUS * stage(state, key))
+    return STRENGTH * TIER_STRENGTH ** (home(key) - 1) * RARITY[creature.rarity][1] * LEVEL_STRENGTH ** (level - 1) * (1 + STAR_STRENGTH * stars) * (1 + STAGE_BONUS * stage(state, key)) * (1 + SHINY_BONUS * is_shiny(state, key))
 
 def strength(state: dict) -> int:
     alone = sum(fight(state, key) for key in whole_team(state)) + (LEAD - 1) * fight(state, state["species"])
@@ -304,13 +322,16 @@ def rate(state: dict, extra: dict = None) -> float:
     """Materials per hour, without boosts. A team that is much stronger than its world needs is up to twice as fast."""
     extra = extra or bonuses(state, state["trip"]["bag"] / capacity(state))
     ease = min(2, max(1, strength(state) / max(35, WORLDS[state["trip"]["world"] - 1].needs)) ** 0.5)
-    return RATE * ease * (1 + extra["speed"]) * (1 + RANK_SPEED * state["rank"]) * MOOD_SPEED[feeling(state)]
+    return RATE * ease * (1 + extra["speed"]) * (1 + RANK_SPEED * state["rank"]) * (1 + GUILD_SPEED * max(0, state.get("guild", 0) - 1)) * MOOD_SPEED[feeling(state)]
 
 def travel(state: dict, seconds: float) -> float:
     """Collects for this long, or until the backpack is full. Returns how long that took."""
     trip, room = state["trip"], capacity(state)
     if trip["bag"] >= room:
-        return seconds
+        if state.get("carried", 0) >= state.get("porter", 0):
+            return seconds
+        unload(state)
+        state["carried"] += 1
     extra = bonuses(state, trip["bag"] / room)
     speed = rate(state, extra) * speed_boost(state) / 3600
     spent = min(seconds, (room - trip["bag"]) / speed)
@@ -346,6 +367,18 @@ def unload(state: dict) -> tuple[int, int]:
         trip["bag"] = 0
     return amount, trip["world"]
 
+def unload_by_hand(state: dict) -> tuple[int, int]:
+    """The porter only works this often until the owner comes back, so there is a reason to."""
+    state["carried"] = 0
+    return unload(state)
+
+def upgrade_porter(state: dict) -> int:
+    """Returns how many backpacks it carries now. The owner pays before this."""
+    if state["porter"] >= len(PORTER_PRICES):
+        raise ActionError("❌ Your porter can't carry any more.")
+    state["porter"] += 1
+    return state["porter"]
+
 def go_to(state: dict, world: int):
     if not 1 <= world <= state["open"]:
         raise ActionError("🔒 That world isn't open yet. Make your team stronger first.")
@@ -359,8 +392,8 @@ def explore_further(state: dict) -> list[int]:
         state["open"] += 1
     return list(range(before + 1, state["open"] + 1))
 
-def hatch(state: dict, world: int) -> tuple[str, str]:
-    """Opens an egg. Returns (who was inside, "new", "star" or "spare")."""
+def hatch(state: dict, world: int) -> tuple[str, str, bool]:
+    """Opens an egg. Returns (who was inside, "new" or "copy", whether it is shiny)."""
     eggs, name = state["eggs"], str(world)
     if eggs.get(name, 0) < 1:
         raise ActionError("🥚 There's no egg to hatch.")
@@ -376,13 +409,51 @@ def hatch(state: dict, world: int) -> tuple[str, str]:
     key = random.choices(pool, chances)[0]
     state["dry"][name] = 0 if key in missing else state["dry"].get(name, 0) + 1
     if key in missing:
-        state["pets"][key] = [1, 0, random.choice(CREATURES[key].colors)]
-        return key, "new"
-    if state["pets"][key][1] < MAX_STARS:
-        state["pets"][key][1] += 1
-        return key, "star"
-    add(state["materials"], world, SPARE)
-    return key, "spare"
+        receive(state, key)
+    else:
+        state["copies"][key] = state["copies"].get(key, 0) + 1
+    shiny = random.random() < SHINY_CHANCE
+    if shiny:  # A shiny copy makes the one they have shiny
+        make_shiny(state, key)
+    return key, "new" if key in missing else "copy", shiny
+
+def use_copies(state: dict, key: str, amount: int):
+    if state["copies"].get(key, 0) < amount or amount < 1:
+        raise ActionError(f"❌ There's no extra {CREATURES[key].name} for that. You get one when it hatches again.")
+    state["copies"][key] -= amount
+    if not state["copies"][key]:
+        del state["copies"][key]
+
+def can_fuse(state: dict, key: str) -> int:
+    """How many extra ones can become stars."""
+    return min(state["copies"].get(key, 0), MAX_STARS - state["pets"][key][1]) if key in state["pets"] else 0
+
+def fuse(state: dict, key: str) -> int:
+    """Turns an extra one into a star. Returns how many stars it has now."""
+    if key in state["pets"] and state["pets"][key][1] >= MAX_STARS:
+        raise ActionError(f"❌ It already has all {MAX_STARS} stars. You can still trade the extra ones.")
+    use_copies(state, key, 1)
+    state["pets"][key][1] += 1
+    count(state, "fuse")
+    return state["pets"][key][1]
+
+def fuse_all(state: dict) -> int:
+    """Returns how many stars that gave."""
+    total = 0
+    for key in list(state["copies"]):
+        for _ in range(can_fuse(state, key)):
+            fuse(state, key)
+            total += 1
+    if not total:
+        raise ActionError("❌ There's nothing to fuse right now. Hatch more eggs to find a pet twice.")
+    return total
+
+def release(state: dict, key: str) -> int:
+    """Lets all extra ones go. Returns the materials that gives."""
+    amount = state["copies"].get(key, 0)
+    use_copies(state, key, amount)
+    add(state["materials"], home(key), SPARE * amount)
+    return SPARE * amount
 
 def full_set(state: dict, group: str, world: int) -> bool:
     return all(key in state["pets"] for key in SETS[group, world])
@@ -436,7 +507,9 @@ def edit(state: dict, key: str, level: int = None, stars: int = None, color: str
     pet = state["pets"][key]
     if level is not None:
         state["grown"].pop(key, None)  # So a lower level also makes it younger
+    shiny = is_shiny(state, key)
     pet[:] = [new if new is not None else old for old, new in zip(pet, (level, stars, color))]
+    make_shiny(state, key, shiny)
 
 def take_away(state: dict, key: str):
     """The strongest pet of the team takes over if it was the main pet."""
@@ -450,6 +523,7 @@ def take_away(state: dict, key: str):
         state["team"].remove(key)
     del state["pets"][key]
     state["grown"].pop(key, None)
+    state["copies"].pop(key, None)
 
 def strongest_team(state: dict):
     others = sorted((key for key in state["pets"] if key != state["species"]), key=lambda key: -fight(state, key))

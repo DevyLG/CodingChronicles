@@ -281,6 +281,7 @@ class PetCog(commands.Cog):
             await interaction.followup.send("❌ You already have a pet. Use `/pet` to see it.", ephemeral=True)
             return
         await self.post(interaction, interaction.user.id)
+        await self.bot.get_cog("PetBookCog").open_guide(interaction)
 
     @app_commands.command(name="pet", description="Shows your own pet, or hatches a random one the first time. You can visit your friends' pets too.")
     @app_commands.describe(member="Whose pet to visit", rename="A new name for your pet")

@@ -147,7 +147,9 @@ CREATE TABLE IF NOT EXISTS reminders (
 -- The tables for pets and coins are made in _migrate(), because their first rows come from older tables
 CREATE TABLE IF NOT EXISTS shop_roles (guild_id INTEGER, role_id INTEGER, price INTEGER, PRIMARY KEY (guild_id, role_id));
 -- Small teams of people from any server (cogs/petguilds.py). They have nothing to do with a guild_id
-CREATE TABLE IF NOT EXISTS pet_guilds (pet_guild INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, leader_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pet_guilds (pet_guild INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, leader_id INTEGER NOT NULL, xp INTEGER NOT NULL DEFAULT 0);
+-- Which of the week's quests a guild already finished, so each one counts once
+CREATE TABLE IF NOT EXISTS pet_guild_quests (pet_guild INTEGER, week TEXT, quest INTEGER, PRIMARY KEY (pet_guild, week, quest));
 CREATE TABLE IF NOT EXISTS pet_guild_members (user_id INTEGER PRIMARY KEY, pet_guild INTEGER NOT NULL, joined INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pet_guild_invites (pet_guild INTEGER, user_id INTEGER, invited INTEGER NOT NULL, PRIMARY KEY (pet_guild, user_id));
 -- One boss each weekend for everybody. weekend is the date of its Friday, and pet_guild the one they were in when they first helped it
@@ -381,6 +383,7 @@ class DatabaseManager:
                 conn.execute("INSERT INTO global_wallets SELECT user_id, SUM(coins), MAX(daily_at), MAX(streak) FROM purses GROUP BY user_id")
 
         add_column("giveaways", "required_role_id", "INTEGER")
+        add_column("pet_guilds", "xp", "INTEGER NOT NULL DEFAULT 0")
         add_column("giveaways", "winners_json", "TEXT")
         add_column("reminders", "interval_seconds", "INTEGER DEFAULT 0")
 
@@ -848,8 +851,8 @@ class DatabaseManager:
         return await self._transact(work)
 
     async def async_get_pet_guilds(self) -> list[dict]:
-        """[{id, name, leader, members: [user IDs, who joined first comes first]}]"""
-        guilds = {guild: {"id": guild, "name": name, "leader": leader, "members": []} for guild, name, leader in await self._fetch("SELECT pet_guild, name, leader_id FROM pet_guilds")}
+        """[{id, name, leader, xp, members: [user IDs, who joined first comes first]}]"""
+        guilds = {guild: {"id": guild, "name": name, "leader": leader, "xp": xp, "members": []} for guild, name, leader, xp in await self._fetch("SELECT pet_guild, name, leader_id, xp FROM pet_guilds")}
         for guild, user_id in await self._fetch("SELECT pet_guild, user_id FROM pet_guild_members ORDER BY joined, user_id"):
             if guild in guilds:
                 guilds[guild]["members"].append(user_id)
@@ -858,6 +861,13 @@ class DatabaseManager:
     async def async_get_pet_guild(self, *, user_id: int = None, name: str = None) -> dict | None:
         """The guild that someone is in, or the one with this name."""
         return next((guild for guild in await self.async_get_pet_guilds() if (user_id in guild["members"] if user_id else guild["name"].lower() == name.strip().lower())), None)
+
+    async def async_finish_guild_quest(self, guild: int, week: str, quest: int, xp: int):
+        """Gives the guild its XP, but only once for each quest."""
+        def work(conn):
+            if conn.execute("INSERT OR IGNORE INTO pet_guild_quests (pet_guild, week, quest) VALUES (?, ?, ?)", (guild, week, quest)).rowcount:
+                conn.execute("UPDATE pet_guilds SET xp = xp + ? WHERE pet_guild = ?", (xp, guild))
+        await self._transact(work)
 
     async def async_get_pet_guild_names(self) -> dict[int, str]:
         return dict(await self._fetch("SELECT pet_guild, name FROM pet_guilds"))

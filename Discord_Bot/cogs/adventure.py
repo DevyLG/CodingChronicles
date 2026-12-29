@@ -37,7 +37,7 @@ def icon(species: str) -> str:
 # --- Texts ---
 
 def stars(state: dict, key: str) -> str:
-    return "⭐" * state["pets"][key][1]
+    return "⭐" * state["pets"][key][1] + "💫" * rules.is_shiny(state, key)
 
 def power_text(state: dict, key: str) -> str:
     emoji, name, _ = rules.POWERS[rules.POWER_OF[key]]
@@ -75,6 +75,8 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
     card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://team.gif", description=f"The team in {world.name}")))
 
     until = "**full!** Unload it to keep going" if trip["bag"] >= room else f"full <t:{int(state['at'] + rules.seconds_left(state))}:R>"
+    if state["porter"]:
+        until += f"\n-# 🛒 Your porter can still unload {state['porter'] - state['carried']} of {state['porter']} times by itself. Unload to give it a rest"
     note = {"happy": "💛 25% faster, because {} is happy", "okay": "🙂 A happy main pet makes the team 25% faster", "sad": "💧 40% slower, because {} is sad"}[feeling].format(state["name"])
     card.add_item(ui.TextDisplay(
         f"**{world.name}** · world {trip['world']}\n🎒 {int(trip['bag']):,} of {room:,} {world.emoji} {world.material} · {until}\n{draw_bar(trip['bag'] / room, 0)}\n"
@@ -120,6 +122,9 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
     more.add_item(AdventureButton("sell", owner_id, emoji="💰"))
     if state["bag_level"] < rules.MAX_BAG:
         more.add_item(AdventureButton("bag", owner_id, label=f"Bigger backpack ({rules.bag_cost(state):,} 🪙)", emoji="⬆️"))
+    if state["porter"] < len(rules.PORTER_PRICES):
+        more.add_item(AdventureButton("porter", owner_id, label=f"{'Better porter' if state['porter'] else 'Hire a porter'} ({rules.PORTER_PRICES[state['porter']]:,} 🪙)", emoji="🛒"))
+    more.add_item(AdventureButton("guide", owner_id, emoji="❔"))
     more.add_item(AdventureButton("look", owner_id, label="Refresh", emoji="🔄"))
     card.add_item(row)
     card.add_item(active)
@@ -285,8 +290,14 @@ class PetsView(SafeView):
             if picked != state["species"]:
                 self.button("Send home" if picked in team else "Join the team", "🧭", discord.ButtonStyle.primary, self.join)
                 self.button("Make main pet", "👑", discord.ButtonStyle.secondary, self.lead)
+            if spare := rules.can_fuse(state, picked):
+                self.button(f"Fuse for a star ({spare})", "🧬", discord.ButtonStyle.success, self.fuse)
+            elif spare := state["copies"].get(picked, 0):
+                self.button(f"Let {spare} extra go (+{spare * rules.SPARE})", rules.WORLDS[rules.home(picked) - 1].emoji, discord.ButtonStyle.secondary, self.release)
         else:
             self.button("Pick my strongest team", "⚔️", discord.ButtonStyle.primary, self.strongest)
+            if ready := sum(rules.can_fuse(state, key) for key in state["copies"]):
+                self.button(f"Fuse everything ({ready})", "🧬", discord.ButtonStyle.success, self.fuse_all)
 
     def button(self, label, emoji, style, work, disabled=False):
         async def click(interaction: discord.Interaction):
@@ -307,6 +318,17 @@ class PetsView(SafeView):
         if (grown := rules.stage(state, self.picked)) > before:
             told += f"\n🎉 **It grew up! {name} is {'an' if rules.STAGES[grown][0] == 'Adult' else 'a'} {rules.STAGES[grown][0]} now**, and its strength and power are bigger."
         return told
+
+    def fuse(self, state: dict) -> str:
+        return f"🧬 **{CREATURES[self.picked].name}** has {'⭐' * rules.fuse(state, self.picked)} now."
+
+    def fuse_all(self, state: dict) -> str:
+        total = rules.fuse_all(state)
+        return f"🧬 Your pets got **{total}** {'star' if total == 1 else 'stars'}!"
+
+    def release(self, state: dict) -> str:
+        place = rules.WORLDS[rules.home(self.picked) - 1]
+        return f"👋 They run off happily and leave you {rules.release(state, self.picked)} {place.emoji} {place.material}."
 
     def join(self, state: dict) -> str:
         rules.join(state, self.picked)
@@ -337,6 +359,10 @@ class PetsView(SafeView):
                 name, needed = rules.STAGES[grown]
                 about.append(f"🌱 Grows into a **{name}** at level {needed}: a new look, more strength and a bigger power.")
             about.append(f"-# Lives in {place.name}. It needs {place.emoji} {place.material} to level up, and you have {state['materials'].get(str(rules.home(key)), 0):,}.")
+            if rules.is_shiny(state, key):
+                about.append(f"💫 **Shiny!** One in {round(1 / rules.SHINY_CHANCE)} eggs. It's {rules.SHINY_BONUS:.0%} stronger.")
+            if extra := state["copies"].get(key, 0):
+                about.append(f"🧬 You have **{extra}** extra. " + ("Fuse one for a star, or trade it with `/trade`." if rules.can_fuse(state, key) else "It has all its stars, so trade them with `/trade` or let them go."))
             picture = await asyncio.to_thread(pet_picture, key, state["pets"][key][2], rules.stage(state, key), "happy", None, "meadow")
             files.append(discord.File(io.BytesIO(picture), "pet.gif"))
             embed.set_image(url="attachment://pet.gif")
@@ -414,6 +440,9 @@ class AdventureCog(commands.Cog):
             state, news = await self.change(interaction, lambda state, wallet: state)
             await interaction.edit_original_response(embed=quests_embed(state, news.strip()))
             return
+        if action == "guide":
+            await self.bot.get_cog("PetBookCog").open_guide(interaction)
+            return
         if action in ("pets", "sell", "crates"):
             await interaction.response.defer(ephemeral=True, thinking=True)
             state = await self.current(owner_id)
@@ -422,14 +451,14 @@ class AdventureCog(commands.Cog):
         await interaction.response.defer()
         lock = self._locks.setdefault(owner_id, asyncio.Lock())
         async with lock:  # So the card is redrawn in the order people clicked
-            told = await {"unload": self.unload, "world": self.go_to, "bag": self.bigger_bag, "eggs": self.hatch, "explore": self.explore, "boost": self.boost}[action](interaction, arg) if action != "look" else None
+            told = await {"unload": self.unload, "world": self.go_to, "bag": self.bigger_bag, "eggs": self.hatch, "explore": self.explore, "boost": self.boost, "porter": self.hire_porter}[action](interaction, arg) if action != "look" else None
             view, picture = await draw(await self.current(owner_id), owner_id)
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await (interaction.followup.send(**told, ephemeral=True) if isinstance(told, dict) else interaction.followup.send(told, ephemeral=True))
 
     async def unload(self, interaction: discord.Interaction, arg: str) -> str:
-        (amount, world), news = await self.change(interaction, lambda state, wallet: rules.unload(state))
+        (amount, world), news = await self.change(interaction, lambda state, wallet: rules.unload_by_hand(state))
         if not amount:
             return "🎒 The backpack is still empty. Come back in a while."
         return f"🎒 You unloaded **{amount:,}** {rules.WORLDS[world - 1].emoji} {rules.WORLDS[world - 1].material}.{news}"
@@ -459,6 +488,14 @@ class AdventureCog(commands.Cog):
         (room, coins), _ = await self.change(interaction, work)
         return f"🎒 The backpack holds **{room:,}** now. You have {coins:,} 🪙 left."
 
+    async def hire_porter(self, interaction: discord.Interaction, arg: str) -> str:
+        def work(state, wallet):
+            if state["porter"] < len(rules.PORTER_PRICES):
+                pets.spend(wallet, rules.PORTER_PRICES[state["porter"]])
+            return rules.upgrade_porter(state), wallet["coins"]
+        (times, coins), _ = await self.change(interaction, work)
+        return f"🛒 When the backpack is full, your porter unloads it by itself, up to **{times}** {'time' if times == 1 else 'times'} until you unload it yourself. You keep it when you rank up. You have {coins:,} 🪙 left."
+
     async def hatch(self, interaction: discord.Interaction, arg: str) -> str:
         def work(state, wallet):
             came, coins, sets = [], 0, []
@@ -466,8 +503,8 @@ class AdventureCog(commands.Cog):
             if not waiting:
                 raise ActionError(f"🥚 No eggs right now. Your team finds one about every {rules.EGG_HOURS} hours.")
             for world in map(int, waiting):
-                key, what = rules.hatch(state, world)
-                came.append((key, what))
+                key, what, shiny = rules.hatch(state, world)
+                came.append((key, what, shiny, rules.can_fuse(state, key)))
                 if what == "new":
                     coins += rules.FIND_COINS * world
                     group = CREATURES[key].world
@@ -477,9 +514,12 @@ class AdventureCog(commands.Cog):
             wallet["coins"] += coins
             return came, coins, sets
         (came, coins, sets), news = await self.change(interaction, work)
-        words = {"new": "🆕 New!", "star": "⭐ One more star", "spare": f"+{rules.SPARE} materials, because it has all its stars"}
-        lines = [f"{rules.RARITY[CREATURES[key].rarity][3]} {icon(key)} **{CREATURES[key].name}** · {words[what]}" for key, what in came]
-        proud = [f"🟡 {interaction.user.mention} hatched a legendary pet: {icon(key)} **{CREATURES[key].name}**!" for key, what in came if what == "new" and CREATURES[key].rarity == "legendary"]
+        words = {("new", False): "🆕 New!", ("copy", True): "🧬 An extra one! Fuse it for a star", ("copy", False): "🧬 An extra one to trade"}
+        lines = [f"{rules.RARITY[CREATURES[key].rarity][3]} {icon(key)} **{CREATURES[key].name}** · {words[what, fuse > 0]}{' · 💫 **Shiny!**' if shiny else ''}" for key, what, shiny, fuse in came]
+        if any(fuse for *_, fuse in came):
+            lines.append("-# Fuse them under **Pets**.")
+        proud = [f"🟡 {interaction.user.mention} hatched a legendary pet: {icon(key)} **{CREATURES[key].name}**!" for key, what, *_ in came if what == "new" and CREATURES[key].rarity == "legendary"]
+        proud += [f"💫 {interaction.user.mention} hatched a **shiny** {icon(key)} **{CREATURES[key].name}**!" for key, _, shiny, _ in came if shiny]
         proud += [f"📖 {interaction.user.mention} found every pet of **{GROUPS[group][1]}** in {rules.WORLDS[world - 1].name}!" for group, world in sets]
         if proud:
             await interaction.followup.send("\n".join(proud), allowed_mentions=NO_PINGS)
@@ -493,7 +533,7 @@ class AdventureCog(commands.Cog):
         bigger = f" One more pet can go along: {rules.TEAM_SIZES[rank]} in total." if rank in rules.TEAM_SIZES else ""
         prize = " You also get something new for your main pet to wear or a new place for it to live." if rank in rules.REWARDS else ""
         await interaction.response.send_message(
-            f"⭐ **Start over as {rules.RANKS[rank]}?**\n**You lose** your materials, backpack upgrades, worlds and every pet's levels.\n**You keep** every pet, how grown up it is, their stars, your coins, crates, boosters, hats and scenes.\n"
+            f"⭐ **Start over as {rules.RANKS[rank]}?**\n**You lose** your materials, backpack upgrades, worlds and every pet's levels.\n**You keep** every pet, how grown up it is, their stars, your porter, your coins, crates, boosters, hats and scenes.\n"
             f"**You get** {rules.RANK_SPEED:.0%} more speed and room in the backpack, {rules.RANK_COINS:.0%} more coins, all of it forever, {rules.ADVANCE_COINS * rank:,} 🪙 and a 🎁 Golden crate.{bigger}{prize}\n-# {state['name']} has to be happy for this.",
             view=AdvanceView(self), ephemeral=True
         )
