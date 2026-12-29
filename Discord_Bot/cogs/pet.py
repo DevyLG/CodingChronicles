@@ -7,7 +7,7 @@ import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs import pet_den
+from cogs import pet_adventure
 from cogs.filter import find_blocked_words
 from cogs.live import ActionError
 from cogs.pet_art import pet_picture
@@ -19,21 +19,20 @@ log = logging.getLogger("bot.pet")
 NAME_LENGTH = 24
 NO_PINGS = discord.AllowedMentions.none()
 NO_PET = "🥚 You don't have a pet here yet. Hatch one with `/pet`!"
-OLD_CARD = "🥚 Everybody has their own pet now! Use `/pet` to hatch or see yours."
+OLD_CARD = "🥚 This card is from an older version. Use `/pet` to hatch or see your pet, and `/adventure` for its team."
 
 # --- Rules ---
 # A pet is a dict that is saved as JSON:
-# name, species, color, born (Unix time), xp, needs: {need: 0 to 100}, at (Unix time the needs were last counted),
+# name, species (a key of CREATURES), born (Unix time), xp, needs: {need: 0 to 100}, at (Unix time the needs were last counted),
 # hat (or None), scene, owned: [hats and scenes that were bought], played: {user ID: when they last played},
-# helpers: {user ID: XP they gave it}, species: a key of CREATURES, forms: {species: color} of every kind it can turn into,
-# den: the idle game (cogs/pet_den.py). The user IDs are text, because JSON has no number keys.
+# helpers: {user ID: XP they gave it}, and everything about adventures (cogs/pet_adventure.py).
+# The user IDs are text, because JSON has no number keys. All of this is about the main pet, which leads the team.
 
 # need -> (emoji, hours from full to empty, color of its bar)
 NEEDS = {"food": ("🍖", 48, 3), "fun": ("🎾", 72, 1), "clean": ("🫧", 96, 0)}
 # XP needed for each stage
 STAGES = (("Baby", 0), ("Kid", 150), ("Teen", 600), ("Adult", 1500), ("Legend", 4000))
 FULL = 95           # A need this high can't be helped any further
-HAPPY, SAD = 70, 35 # Average of the needs
 HAPPY_BONUS = 1.25  # Its owner earns this much more while the pet is happy
 
 # action -> (need, points, price, what happened)
@@ -48,51 +47,36 @@ FINDS = (5, 15)  # Coins the owner finds while playing
 def new_pet(name: str, now: int, species: str = None) -> dict:
     """A surprise if no species is given."""
     species = species or random.choice(EGGS)
-    color = random.choice(CREATURES[species].colors)
-    return {
-        "name": name, "species": species, "color": color, "forms": {species: color}, "den": pet_den.new_den(), "born": now, "xp": 0,
+    return pet_adventure.new_adventure(species) | {
+        "name": name, "species": species, "born": now, "xp": 0,
         "needs": {need: 60 for need in NEEDS}, "at": now, "hat": None, "scene": "meadow", "owned": ["meadow"], "played": {}, "helpers": {}
     }
 
 def catch_up(pet: dict, now: int):
-    """Counts the time that passed: the needs go down and the den gathers essence.
+    """Counts the time that passed: the needs go down and the team collects materials.
 
     A pet gets sad, but it never dies or runs away.
     """
     left = max(0, now - pet["at"])
     while left > 0:
-        # Hour by hour, because the den slows down as the pet gets less happy. A sad pet stays sad
+        # Hour by hour, because the team slows down as the main pet gets less happy
         step = left if mood(pet) == "sad" else min(left, 3600)
-        pet_den.gain(pet["den"], pet_den.speed(pet["den"], mood(pet)) * step)
+        slower = 1 + pet_adventure.bonuses(pet)["care"]
+        step = min(step, max(1, pet_adventure.travel(pet, step)))
         for need, (_, lasts, _) in NEEDS.items():
-            pet["needs"][need] = max(0, pet["needs"][need] - step / 3600 * 100 / lasts)
+            pet["needs"][need] = max(0, pet["needs"][need] - step / 3600 * 100 / lasts / slower)
         left -= step
-    pet["at"] = max(now, pet["at"])
+        pet["at"] += step
+    pet["at"] = max(now, int(pet["at"]))
 
-def mood(pet: dict) -> str:
-    average = sum(pet["needs"].values()) / len(NEEDS)
-    if average < SAD or min(pet["needs"].values()) < 10:
-        return "sad"
-    return "happy" if average >= HAPPY else "okay"
+mood = pet_adventure.feeling
 
 def stage(pet: dict) -> int:
     return max(index for index, (_, xp) in enumerate(STAGES) if pet["xp"] >= xp)
 
 def with_bonus(pet: dict, coins: int) -> int:
-    """What someone earns, counting how the pet feels and the den's rank. Call catch_up() first."""
-    return round(coins * (HAPPY_BONUS if mood(pet) == "happy" else 1) * (1 + pet_den.RANK_COINS * pet["den"]["rank"]))
-
-def unlock(pet: dict, species: str) -> bool:
-    """Lets the pet turn into another kind. Returns whether that is new."""
-    if species in pet["forms"]:
-        return False
-    pet["forms"][species] = random.choice(CREATURES[species].colors)
-    return True
-
-def change_form(pet: dict, species: str):
-    if species not in pet["forms"]:
-        raise ActionError("❌ That creature has to be found in the den first.")
-    pet["species"], pet["color"] = species, pet["forms"][species]
+    """What someone earns, counting how the pet feels and their rank. Call catch_up() first."""
+    return round(coins * (HAPPY_BONUS if mood(pet) == "happy" else 1) * (1 + pet_adventure.RANK_COINS * pet["rank"]))
 
 def spend(wallet: dict, price: int):
     if wallet["coins"] < price:
@@ -168,7 +152,7 @@ def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
 
     row = ui.ActionRow()
     more = ui.ActionRow()
-    for action, emoji in (("feed", "🍖"), ("play", "🎾"), ("wash", "🫧"), ("den", "🔮"), ("shop", "🛍️"), ("look", "🔄")):
+    for action, emoji in (("feed", "🍖"), ("play", "🎾"), ("wash", "🫧"), ("adventure", "🧭"), ("shop", "🛍️"), ("look", "🔄")):
         price = CARE[action][2] if action in CARE else 0
         label = {"look": "Refresh"}.get(action, action.title()) + (f" ({price})" if price else "")
         style = discord.ButtonStyle.primary if action in CARE else discord.ButtonStyle.secondary
@@ -180,7 +164,7 @@ def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
     return view
 
 async def draw(pet: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
-    picture = await asyncio.to_thread(pet_picture, pet["species"], pet["color"], stage(pet), mood(pet), pet["hat"], pet["scene"])
+    picture = await asyncio.to_thread(pet_picture, pet["species"], pet["pets"][pet["species"]][2], stage(pet), mood(pet), pet["hat"], pet["scene"])
     return build_card(pet, owner_id), discord.File(io.BytesIO(picture), "pet.gif")
 
 class PetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverpet:(?P<action>[a-z]+)(?::(?P<owner>\d+))?"):
@@ -213,7 +197,7 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
             *(discord.SelectOption(label=CREATURES[species].name, value=species) for species in EGGS)
         ])
         self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
-        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into 200 others once you find them in your den.", component=self.species))
+        self.add_item(discord.ui.Label(text="What's inside?", description="This is your first pet. Your team can find 300 more.", component=self.species))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")
@@ -238,10 +222,12 @@ class PetCog(commands.Cog):
         if (interaction.guild_id, owner_id) not in self.bot.pet_owners:
             raise ActionError(OLD_CARD)
         mine = interaction.user.id == owner_id
-        if action in ("shop", "den"):
+        if action == "den":
+            raise ActionError(OLD_CARD)
+        if action in ("shop", "adventure"):
             if not mine:
                 raise ActionError(f"❌ That's someone else's. Use `/{action}` for your own.")
-            await (self.bot.get_cog("EconomyCog").open_shop if action == "shop" else self.bot.get_cog("DenCog").open_den)(interaction)
+            await (self.bot.get_cog("EconomyCog").open_shop if action == "shop" else self.bot.get_cog("AdventureCog").open_adventure)(interaction)
             return
         await interaction.response.defer()
         told = grew = None

@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, checkpoint, den, economy, giveaways, pet, pet_art, pet_creatures, pet_den, players, polls, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import adventure, announcements, antispam, autoroles, checkpoint, economy, giveaways, pet, pet_adventure, pet_art, pet_creatures, players, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -1967,18 +1967,28 @@ class PetScreen:
         await next(b for b in self.card.walk_children() if getattr(b, "action", None) == action).callback(interaction)
         return interaction
 
-    async def call(self, member, choice, count=1):
+    async def go(self, member, world):
         interaction = self.person(member)
         interaction.response.is_done.return_value = True
-        interaction.data = {"values": [choice]}
-        await next(b for b in self.card.walk_children() if type(b).__name__ == "DenMenu" and b.count == count).callback(interaction)
+        interaction.data = {"values": [str(world)]}
+        await next(b for b in self.card.walk_children() if type(b).__name__ == "WorldMenu").callback(interaction)
         return interaction
 
-    async def set_den(self, **changes):
-        await self.bot.db.async_visit_pet(GUILD, 11, lambda p, w: p["den"].update(changes))
+    async def click(self, member, label):
+        """Presses a button on a private screen."""
+        await next(b for b in self.shop.view.children if (getattr(b, "label", None) or "").startswith(label)).callback(self.person(member))
+        return self.shop.embed.description if self.shop.embed else None
 
-    async def den(self):
-        return (await self.bot.db.async_get_pet(GUILD, 11))["den"]
+    async def choose(self, member, menu, pick, *values):
+        getattr(self.shop.view, menu)._values = [*values]
+        await getattr(self.shop.view, pick)(self.person(member))
+        return self.shop.embed.description
+
+    async def set(self, **changes):
+        await self.bot.db.async_visit_pet(GUILD, 11, lambda p, w: p.update(changes))
+
+    async def state(self):
+        return await self.bot.db.async_get_pet(GUILD, 11)
 
     def text(self) -> str:
         return json.dumps(self.card.to_components(), ensure_ascii=False)
@@ -2075,7 +2085,7 @@ def test_everything_in_the_shop_can_be_drawn():
     assert set(economy.HATS) == set(pet_art.HATS) and set(economy.SCENES) == set(pet_art.SCENES) == set(pet_art.SHADOWS)
     assert len(pet.STAGES) == len(pet_art.SIZES)
     assert len(economy.GOODS) <= 25
-    assert {key for key, goods in economy.GOODS.items() if goods[2] is None} == set(pet_den.REWARDS.values())
+    assert {key for key, goods in economy.GOODS.items() if goods[2] is None} == set(pet_adventure.REWARDS.values())
     for number, (species, creature) in enumerate(list(pet_creatures.CREATURES.items())[::5]):
         hat = [None, *pet_art.HATS][number % 10]
         picture = pet_art.pet_picture(species, creature.colors[-1], number % 5, pet_art.MOODS[number % 3], hat, list(pet_art.SCENES)[number % 8])
@@ -2125,23 +2135,23 @@ def test_friends_can_visit_a_pet_but_not_play_its_den_or_shop(tmp_path):
         assert await screen.coins(owner) == 90  # Only the owner finds coins, so visiting many pets isn't a job
         await screen.press("play", friend)
         assert await screen.coins(friend) > 0
-        for action in ("den", "shop"):
+        for action in ("adventure", "shop"):
             assert "someone else's" in (await screen.press(action, owner)).followup.send.call_args.args[0]
         nobody = await screen.use("pet", friend, owner)
         assert "doesn't have a pet" in nobody.response.send_message.call_args.args[0]
 
         await screen.hatch(owner)
-        await screen.use("den", friend)
-        for action in ("pat", "creatures"):
-            assert "someone else's den" in (await screen.press(action, owner)).followup.send.call_args.args[0]
-        await screen.set_den(essence=100)
-        assert "someone else's den" in (await screen.call(owner, "fog:1")).followup.send.call_args.args[0]
-        assert (await screen.den())["pats"] == 0 and not (await screen.den())["found"]
-        # Buttons on cards from when the whole server shared one pet
-        for button in (pet.PetButton("feed", None), den.DenButton("pat", None)):
+        await screen.use("adventure", friend)
+        for action in ("unload", "eggs", "pets", "sell", "bag"):
+            assert "someone else's team" in (await screen.press(action, owner)).followup.send.call_args.args[0]
+        await screen.set(open=2)
+        await screen.press("look", owner)
+        assert "someone else's team" in (await screen.go(owner, 2)).followup.send.call_args.args[0]
+        # Buttons on cards from older versions
+        for button in (pet.PetButton("feed", None), pet.PetButton("den", 11), adventure.OldDenButton(discord.ui.Button(custom_id="serverden:pat"))):
             old = screen.person(friend)
             await button.callback(old)
-            assert "own pet now" in str(old.response.send_message.call_args or old.followup.send.call_args)
+            assert "older version" in str(old.response.send_message.call_args or old.followup.send.call_args)
     with_pet(tmp_path, play)
 
 def test_chatting_pays_once_a_minute_and_never_for_removed_messages(tmp_path):
@@ -2263,20 +2273,23 @@ def test_the_pet_and_its_buttons_survive_a_restart(tmp_path):
             await bot.hatch_pet(GUILD, 11, make_pet())
         async with running_bot(tmp_path) as bot:
             assert bot.pet_owners == {(GUILD, 11)}
-            for button in ("serverpet:feed:11", "serverden:pat:11", "serverdenmenu:10:11", "serverpet:feed", "serverden:pat", "serverdenmenu:10"):
+            for button in ("serverpet:feed:11", "adventure:unload:11", "adventureworld:11", "serverpet:feed", "serverden:pat", "serverdenmenu:10:11"):
                 assert any(pattern.fullmatch(button) for pattern in bot._connection._view_store._dynamic_items)
     asyncio.run(run())
 
 
-# --- The den ---
+# --- Adventures ---
 
-def make_den(**changes):
-    return pet_den.new_den() | changes
+HAPPY_NEEDS = {need: 100 for need in pet.NEEDS}
 
-def test_there_are_a_hundred_creatures_of_each_and_no_two_look_alike():
+def owns(*keys, level=1):
+    return {key: [level, 0, pet_creatures.CREATURES[key].colors[0]] for key in keys}
+
+def test_there_are_a_hundred_pets_in_each_group_and_no_two_look_alike():
     sets = pet_creatures.SETS
-    assert {world: sum(len(keys) for (w, _), keys in sets.items() if w == world) for world in pet_creatures.WORLDS} == {"fog": 100, "realm": 100}
-    assert len(sets) == 20 and {len(keys) for keys in sets.values()} == {10} and set(pet_creatures.EGGS) <= set(pet_creatures.CREATURES)
+    assert {group: sum(len(keys) for (g, _), keys in sets.items() if g == group) for group in pet_creatures.WORLDS} == {"fog": 100, "realm": 100, "arc": 100}
+    assert len(sets) == 30 and {len(keys) for keys in sets.values()} == {10} and set(pet_creatures.EGGS) <= set(pet_creatures.CREATURES)
+    assert len(pet_adventure.WORLDS) == pet_creatures.TIERS == len(pet_art.BACKDROPS) and len(pet_creatures.CREATURES) == 304
     looks = {}
     for key, creature in pet_creatures.CREATURES.items():
         assert re.fullmatch(r"[a-z_]{2,27}", key)  # So it fits in an emoji's name
@@ -2291,7 +2304,7 @@ def test_there_are_a_hundred_creatures_of_each_and_no_two_look_alike():
             if looks[one].keys() == looks[other].keys():  # The same outline needs other colors
                 assert sum(looks[one][spot] != looks[other][spot] for spot in looks[one]) > 100, (one, other)
 
-def test_every_detail_of_a_creature_is_drawn(monkeypatch):
+def test_every_detail_of_a_pet_is_drawn(monkeypatch):
     for key, creature in pet_creatures.CREATURES.items():
         full = pet_art.draw_pet(key, creature.colors[0], 3, "happy", None, 0, False).cells
         for part in creature.parts:
@@ -2300,138 +2313,231 @@ def test_every_detail_of_a_creature_is_drawn(monkeypatch):
             assert pet_art.draw_pet(key, creature.colors[0], 3, "happy", None, 0, False).cells != full, (key, part)
         monkeypatch.setitem(pet_art.CREATURES, key, creature)
 
-def test_the_den_gathers_while_everyone_is_away_and_slows_down_when_the_pet_is_sad():
-    p = make_pet(needs={need: 100 for need in pet.NEEDS}, den=make_den(creatures={"reading_bookling": 10}))
+def test_every_legendary_pet_has_a_power_nobody_else_has():
+    legendary = {key for key, creature in pet_creatures.CREATURES.items() if creature.rarity == "legendary"}
+    specials = pet_adventure.SPECIALS
+    assert set(specials) == legendary and len(legendary) == 60
+    assert len({(s.power, s.test) for s in specials.values()}) == len({s.title for s in specials.values()}) == 60
+    assert {s.power for s in specials.values()} == set(pet_adventure.POWERS) and {s.test for s in specials.values()} <= set(pet_adventure.TESTS)
+    for keys in pet_creatures.SETS.values():
+        assert {pet_adventure.POWER_OF[key] for key in keys} == set(pet_adventure.POWERS)
+    # The room in the backpack can't depend on how full it is
+    assert not any(s.power == "bag" and s.test in ("fresh", "heavy") for s in specials.values())
+
+@pytest.mark.parametrize("test, yes, no", [
+    ("gloomy", {"needs": {"food": 50, "fun": 50, "clean": 50}}, {}), ("home", {"world": 2}, {"world": 1}), ("deep", {"world": 8}, {"world": 7}),
+    ("shallow", {"world": 3}, {"world": 4}), ("fresh", {"full": 0.1}, {"full": 0.5}), ("heavy", {"full": 0.6}, {"full": 0.4}),
+    ("fog", {"team": ["seer_hound"]}, {"team": ["bone_rat"]}), ("realm", {"team": ["bone_rat"]}, {"team": ["shrine_cat"]}), ("arc", {"team": ["shrine_cat"]}, {}),
+    ("mixed", {"team": ["bone_rat", "shrine_cat"]}, {"team": ["bone_rat"]}), ("pure", {"team": ["seer_hound"]}, {"team": ["bone_rat"]}),
+    ("commons", {"team": ["bone_rat", "seer_hound"]}, {"team": ["bone_rat"]}), ("legends", {"team": ["glass_moth"]}, {"team": ["bone_rat"]}),
+    ("only", {"team": ["bone_rat"]}, {"team": ["glass_moth"]}), ("solo", {}, {"team": ["bone_rat"]}), ("weekend", {"at": 1_800_100_000}, {"at": 1_800_400_000}),
+    ("dressed", {"hat": "bow"}, {}), ("trained", {"level": 10}, {"level": 9}), ("starred", {"stars": 3}, {"stars": 2}), ("lead", {}, {"main": "bone_rat"}),
+    ("follow", {"main": "bone_rat"}, {}), ("collector", {"many": True}, {}), ("happy", {}, {"needs": {"food": 0, "fun": 0, "clean": 0}}), ("away", {"world": 1}, {"world": 2})
+])
+def test_special_powers_work_only_under_their_condition(test, yes, no):
+    me = next(key for key in pet_creatures.SETS["fog", 2] if pet_creatures.CREATURES[key].rarity == "legendary")
+
+    def holds(world=5, full=0.5, team=(), main=me, level=1, stars=0, many=False, **changes):
+        p = make_pet(needs=dict(HAPPY_NEEDS), species=main, team=[key for key in (*team, *([me] if main != me else []))])
+        p["pets"] = owns(me, *team, main, *(list(pet_creatures.CREATURES)[:100] if many else ()))
+        p["pets"][me][:2] = level, stars
+        p["trip"]["world"] = world
+        p.update(changes)
+        return pet_adventure.TESTS[test][1](p, me, pet_adventure.whole_team(p), full)
+    assert holds(**yes) and not holds(**no)
+
+def test_a_team_collects_until_the_backpack_is_full_even_while_everyone_is_away():
+    p = make_pet(needs=dict(HAPPY_NEEDS))
     pet.catch_up(p, NOW + 3600)
-    assert round(p["den"]["essence"]) == 10 * 3600 * 1.5
-    # Looking often or once gives about the same
+    hour = p["trip"]["bag"]
+    assert hour == pytest.approx(pet_adventure.RATE * pet_adventure.MOOD_SPEED["happy"])
     often, once = copy.deepcopy(p), copy.deepcopy(p)
-    for hour in range(2, 100):
-        pet.catch_up(often, NOW + hour * 3600)
-    pet.catch_up(once, NOW + 99 * 3600)
-    assert often["den"]["total"] == pytest.approx(once["den"]["total"])
-    before = once["den"]["total"]
-    pet.catch_up(once, NOW + 99 * 3600 + 365 * 86400)
-    assert once["den"]["total"] - before == pytest.approx(10 * 365 * 86400 / 2)
+    for quarter in range(5, 40):
+        pet.catch_up(often, NOW + quarter * 900)
+    pet.catch_up(once, NOW + 39 * 900)
+    assert often["trip"]["bag"] == pytest.approx(once["trip"]["bag"]) and often["eggs"] == once["eggs"]
+    pet.catch_up(p, NOW + 365 * 86400)
+    assert p["trip"]["bag"] == pet_adventure.capacity(p) and p["at"] == NOW + 365 * 86400 and pet.mood(p) == "sad"
+    assert sum(p["eggs"].values()) <= 3  # A full backpack also ends the search for eggs
+    assert pet_adventure.seconds_left(p) == 0
 
-def test_calls_get_more_expensive_and_reach_further_one_tier_at_a_time():
-    d = make_den(essence=1000)
-    assert pet_den.known_tiers(d) == 1
-    with pytest.raises(pet_den.ActionError, match="reach"):
-        pet_den.call(d, "fog", 2, 1)
-    came, new = pet_den.call(d, "fog", 1, 10)
-    assert len(came) == 10 and new == list(dict.fromkeys(came)) == d["found"]
-    assert d["essence"] == 1000 - 305 and pet_den.price(d, 1) == 61
-    pet_den.call(d, "realm", 2, 1)
-    assert pet_den.known_tiers(d) == pet_den.FIRST_TIERS == 2  # The next one needs a higher rank
-    d["rank"] = 1
-    assert pet_den.known_tiers(d) == 3
-    with pytest.raises(pet_den.ActionError, match="takes 1.10K"):
-        pet_den.call(d, "fog", 3, 1)
+def test_powers_add_up_and_a_cheerleader_makes_them_stronger():
+    of = lambda power: next(key for key in pet_creatures.SETS["fog", 1] if pet_adventure.POWER_OF[key] == power)
+    p = make_pet(species=of("loot"), needs=dict(HAPPY_NEEDS), pets=owns(*pet_creatures.SETS["fog", 1]))
+    p["trip"]["bag"] = 100
+    alone = pet_adventure.bonuses(p)["loot"]
+    p["team"] = [of("cheer")]
+    assert pet_adventure.bonuses(p)["loot"] > alone > 0
+    assert pet_adventure.unload(p)[0] == int(100 * (1 + pet_adventure.bonuses(p)["loot"])) == p["materials"]["1"] and p["trip"]["bag"] == 0
 
-def test_bad_luck_ends_and_every_set_can_be_completed(monkeypatch):
-    monkeypatch.setattr(pet_den.random, "choices", lambda pool, weights: [pool[0]])  # The worst luck there is
-    d, calls = make_den(essence=1e99), 0
-    while not pet_den.is_full(d, "fog", 1):
-        pet_den.call(d, "fog", 1, 1)
-        calls += 1
-    assert calls <= 10 * (pet_den.LUCKY_CALL + 1)
-    assert pet_den.boost(d) == pytest.approx(1.2)  # Ten finds and a full set
+def test_eggs_bring_someone_new_after_bad_luck_and_repeats_give_stars(monkeypatch):
+    monkeypatch.setattr(pet_adventure.random, "choices", lambda pool, weights: [pool[0]])  # The worst luck there is
+    p, count = make_pet(eggs={"1": 200}), 0
+    first = pet_creatures.SETS["fog", 1][0]
+    assert [pet_adventure.hatch(p, 1)[1] for _ in range(3)] == ["new", "star", "star"] and p["pets"][first][:2] == [1, 2]
+    while not all(pet_adventure.full_set(p, group, 1) for group in pet_creatures.WORLDS):
+        pet_adventure.hatch(p, 1)
+        count += 1
+    assert count <= 30 * (pet_adventure.LUCKY_EGG + 1) and p["pets"][first][1] == pet_adventure.MAX_STARS
+    assert pet_adventure.hatch(p, 1)[1] == "spare" and p["materials"]["1"] >= pet_adventure.SPARE
+    with pytest.raises(pet_adventure.ActionError):
+        pet_adventure.hatch(p, 2)
 
-def test_advancing_starts_over_but_keeps_the_collection(monkeypatch):
-    essence, finds = pet_den.ADVANCES[0]
-    found = [key for keys in pet_creatures.SETS.values() for key in keys][:finds]
-    d = make_den(essence=5, total=essence, creatures={"seer_hound": 3}, pats=2, found=found[:-1])
-    with pytest.raises(pet_den.ActionError, match="different creatures"):
-        pet_den.advance(d, "happy")
-    d["found"] = found
-    with pytest.raises(pet_den.ActionError, match="happy"):
-        pet_den.advance(d, "okay")
-    pet_den.advance(d, "happy")
-    assert d == make_den(rank=1, found=found, pats=2)
-    with pytest.raises(pet_den.ActionError):
-        pet_den.advance(d, "happy")
-    with pytest.raises(pet_den.ActionError, match="highest"):
-        pet_den.advance(make_den(rank=len(pet_den.RANKS) - 1, total=1e99), "happy")
-    assert len(pet_den.ADVANCES) == len(pet_den.RANKS) - 1
-    for rank, (_, finds) in enumerate(pet_den.ADVANCES):  # Never more than can be found by then
-        assert finds <= 20 * min(pet_den.TIERS, pet_den.FIRST_TIERS + rank)
+def test_levels_cost_materials_from_the_pets_home_world():
+    p = make_pet(pets=owns("alley_cat", "bone_rat", "dusk_raven"), materials={"1": 100})
+    before = pet_adventure.fight(p, "bone_rat")
+    assert pet_adventure.level_up(p, "bone_rat") == 2 and p["materials"]["1"] == 85 and pet_adventure.fight(p, "bone_rat") > before
+    with pytest.raises(pet_adventure.ActionError, match="Mushroom Hollow"):
+        pet_adventure.level_up(p, "dusk_raven")
+    p["materials"], p["pets"]["bone_rat"][0] = {"1": 10 ** 9}, 48
+    with pytest.raises(pet_adventure.ActionError, match="highest"):
+        pet_adventure.level_up(p, "bone_rat", 5)
 
-@pytest.mark.parametrize("number, text", [(0, "0"), (1.5, "1.5"), (999, "999"), (1234, "1.23K"), (999_999, "1.00M"), (5.1e9, "5.10B"), (2e33, "2,000,000,000.00Sp")])
-def test_big_numbers_stay_short(number, text):
-    assert pet_den.short(number) == text
+def test_teams_have_a_size_and_the_main_pet_always_goes_along():
+    p = make_pet(pets=owns("alley_cat", "bone_rat", "dusk_raven", "seer_hound"))
+    pet_adventure.join(p, "bone_rat")
+    pet_adventure.join(p, "dusk_raven")
+    with pytest.raises(pet_adventure.ActionError, match="full"):
+        pet_adventure.join(p, "seer_hound")
+    pet_adventure.lead(p, "bone_rat")
+    assert pet_adventure.whole_team(p) == ["bone_rat", "alley_cat", "dusk_raven"]
+    for key in ("bone_rat", "the_fool"):
+        with pytest.raises(pet_adventure.ActionError):
+            pet_adventure.join(p, key)
+    p["rank"] = 2
+    pet_adventure.join(p, "seer_hound")
+    assert len(p["team"]) == 3
 
-def test_playing_the_den(tmp_path, monkeypatch):
+def test_starting_over_keeps_the_pets_and_makes_everything_faster():
+    needed, count = pet_adventure.ADVANCES[0]
+    p = make_pet(pets=owns(*list(pet_creatures.CREATURES)[:count - 1], level=25), bag_level=3, open=4, materials={"1": 5}, needs=dict(HAPPY_NEEDS))
+    pet_adventure.strongest_team(p)
+    assert pet_adventure.strength(p) >= needed
+    with pytest.raises(pet_adventure.ActionError, match="different pets"):
+        pet_adventure.advance(p)
+    p["pets"] |= owns("the_fool")
+    p["pets"]["alley_cat"][1] = 4
+    with pytest.raises(pet_adventure.ActionError, match="happy"):
+        pet_adventure.advance(p | {"needs": {need: 50 for need in pet.NEEDS}})
+    slow, team = pet_adventure.rate(p | {"trip": {"world": 1, "bag": 0, "egg": 0}}), p["team"]
+    pet_adventure.advance(p)
+    assert (p["rank"], p["bag_level"], p["open"], p["materials"], p["trip"]["world"]) == (1, 0, 1, {}, 1)
+    assert len(p["pets"]) == count and {level for level, _, _ in p["pets"].values()} == {1} and p["pets"]["alley_cat"][1] == 4 and p["team"] == team
+    assert pet.with_bonus(p, 100) == 131
+    assert len(pet_adventure.ADVANCES) == len(pet_adventure.RANKS) - 1
+    for old, new in zip(pet_adventure.ADVANCES, pet_adventure.ADVANCES[1:]):
+        assert old[0] < new[0] and old[1] < new[1] <= 300
+    with pytest.raises(pet_adventure.ActionError, match="highest"):
+        pet_adventure.advance(p | {"rank": 10})
+
+def test_going_on_adventures_from_the_card(tmp_path, monkeypatch):
     async def play(screen, owner, friend):
-        module = screen.bot.extensions["cogs.den"]
-        monkeypatch.setattr(module, "REDRAW_SECONDS", 0.3)
-        monkeypatch.setattr(pet_den.random, "random", lambda: 0.9)
-        await screen.press("den", friend)
-        assert "Nobody lives here yet" in screen.text()
-        # Twenty clicks at once: each pat counts, but the message is drawn once
-        clicks = await asyncio.gather(*(screen.press("pat", member) for member in [friend] * 20))
-        assert (await screen.den())["pats"] == 20
-        assert sum(click.edit_original_response.await_count for click in clicks) == 1
-        assert "20 essence" in screen.text()
+        monkeypatch.setattr(pet_adventure.random, "choices", lambda pool, weights: [pool[0]])
+        await screen.press("adventure", friend)
+        assert "Lantern Harbor" in screen.text() and screen.picture.filename == "team.gif"
+        await screen.set(trip={"world": 1, "bag": 200, "egg": 0}, eggs={"1": 2})
+        await screen.press("look", owner)  # Everybody may look
+        assert "Hatch (2)" in screen.text()
+        # Two clicks at the same moment unload once
+        await asyncio.gather(*(screen.press("unload", friend) for _ in range(2)))
+        assert (await screen.state())["materials"]["1"] in (200, 220)
+        hatched = (await screen.press("eggs", friend)).followup.send.call_args.args[0]
+        assert "Seer Hound" in hatched and "New!" in hatched and "One more star" in hatched and await screen.coins(friend) == pet_adventure.FIND_COINS
+        assert "No eggs" in (await screen.press("eggs", friend)).followup.send.call_args.args[0]
+        assert "costs 40" in (await screen.press("bag", friend)).followup.send.call_args.args[0]
+        await screen.bot.db.async_add_coins(GUILD, [friend.id], 40)
+        assert "holds" in (await screen.press("bag", friend)).followup.send.call_args.args[0]
 
-        monkeypatch.setattr(pet_den.random, "choices", lambda pool, weights: [pool[0]])
-        coins = await screen.coins(friend)
-        found = (await screen.call(friend, "fog:1")).followup.send.call_args.args[0]
-        assert "found something new and got 25" in found and "Seer Hound" in found
-        assert await screen.coins(friend) == coins + 25
-        await screen.set_den(essence=5000)
-        await screen.press("look", friend)
-        again = await screen.call(friend, "fog:1", 10)
-        assert "Seer Hound ×10" in again.followup.send.call_args.args[0] and again.followup.send.call_args.kwargs["ephemeral"]
-        await screen.set_den(essence=0)
-        refused = await screen.call(friend, "fog:1")
-        assert "That takes" in refused.followup.send.call_args.args[0]
-
-        await screen.press("creatures", friend)
+        await screen.press("pets", friend)
+        assert "Alley Cat" in screen.shop.embed.description
+        await screen.choose(friend, "places", "pick_place", "1")
         assert screen.shop.embed.description.count("Not found yet") == 9
-        screen.shop.view.creatures._values = ["seer_hound"]
-        await screen.shop.view.pick_creature(screen.person(friend))
-        await screen.shop.view.transform(screen.person(friend))
-        assert (await screen.bot.db.async_get_pet(GUILD, 11))["species"] == "seer_hound"
-        screen.shop.view.sets._values = ["realm:10"]
-        await screen.shop.view.pick_set(screen.person(friend))
+        await screen.choose(friend, "pets", "pick_pet", "seer_hound")
+        assert "is level 2" in await screen.click(friend, "+1 level")
+        assert "goes along" in await screen.click(friend, "Join the team")
+        assert "stays home" in await screen.click(friend, "Send home")
+        assert "your main pet now" in await screen.click(friend, "Make main pet")
+        await screen.choose(friend, "groups", "pick_group", "arc")
         assert screen.shop.embed.description.count("Not found yet") == 10
+        await screen.choose(friend, "places", "pick_place", "0")
+        await screen.click(friend, "Pick my strongest")
+        saved = await screen.state()
+        assert saved["species"] == "seer_hound" and saved["team"] == ["alley_cat"]
+
+        await screen.set(materials={"1": 500, "2": 100})
+        await screen.press("sell", friend)
+        coins = await screen.coins(friend)
+        await screen.choose(friend, "menu", "pick", "1", "2")
+        assert "Sold for **" in await screen.click(friend, "Sell for")
+        assert await screen.coins(friend) >= coins + 65 and not (await screen.state())["materials"]
     with_pet(tmp_path, play)
 
-def test_a_full_set_and_an_advance_pay_once(tmp_path):
+def test_a_strong_team_opens_worlds_and_ranks_up_once(tmp_path):
     async def play(screen, owner, friend):
         everyone = [key for keys in pet_creatures.SETS.values() for key in keys]
-        await screen.set_den(essence=1e6, found=pet_creatures.SETS["fog", 1][1:], dry={"fog:1": 99})
-        await screen.use("den", friend)
-        await screen.call(friend, "fog:1")
-        assert "completed The Gray Fog, tier 1" in screen.public[-1]
-        assert await screen.coins(friend) == 125
-
-        await screen.set_den(total=2e6, found=everyone[:30])
-        await screen.bot.db.async_visit_pet(GUILD, 11, lambda p, w: p["needs"].update(food=100, fun=100, clean=100))
+        await screen.set(pets=owns("alley_cat", *everyone[:20], level=25), needs=dict(HAPPY_NEEDS), trip={"world": 1, "bag": 50, "egg": 0})
+        await screen.use("adventure", friend)
+        await screen.press("pets", friend)
+        assert "is open now" in await screen.click(friend, "Pick my strongest")
         await screen.press("look", friend)
+        assert "on its way to **Mushroom Hollow**" in (await screen.go(friend, 2)).followup.send.call_args.args[0]
+        assert (await screen.state())["materials"]["1"] >= 50
+        assert "isn't open yet" in (await screen.go(friend, 10)).followup.send.call_args.args[0]
         asked = await screen.press("advance", friend)
         view = asked.response.send_message.call_args.kwargs["view"]
         await asyncio.gather(*(view.children[0].callback(screen.person(friend)) for _ in range(2)))
-        assert (await screen.den())["rank"] == 1 and len((await screen.den())["found"]) == 30
-        assert await screen.coins(friend) == 325
-        assert "advanced to Sequence 9" in screen.public[-1]
+        saved = await screen.state()
+        assert saved["rank"] == 1 and len(saved["pets"]) == 21 and await screen.coins(friend) == 200
+        assert "reached Sequence 9" in screen.public[-1]
         assert "wearing the" in await screen.buy(friend, "tophat")  # The reward costs nothing
         assert "Earned at" in (await screen.offer(friend, "throne")).label
+        assert "older version" not in str(screen.public)
     with_pet(tmp_path, play)
 
-def test_the_fullest_den_fits_on_a_card(monkeypatch):
-    monkeypatch.setattr(den, "creature_emojis", {key: discord.PartialEmoji(name=f"den1_{key}", id=10 ** 18) for key in pet_creatures.CREATURES})
+def test_legendary_pets_and_full_sets_are_announced(tmp_path, monkeypatch):
+    async def play(screen, owner, friend):
+        monkeypatch.setattr(pet_adventure.random, "choices", lambda pool, weights: [pool[0]])
+        ten = pet_creatures.SETS["arc", 1]
+        missing = [key for group in ("fog", "realm") for key in pet_creatures.SETS[group, 1]]
+        await screen.set(pets=owns("alley_cat", *missing, *ten[:-1]), eggs={"1": 1}, dry={"1": 9})
+        await screen.use("adventure", friend)
+        await screen.press("eggs", friend)
+        assert "legendary pet" in screen.public[-1] and "Straw Hat Monkey" in screen.public[-1] and "every pet of **The Endless Arc**" in screen.public[-1]
+        assert await screen.coins(friend) == pet_adventure.FIND_COINS + pet_adventure.SET_COINS
+    with_pet(tmp_path, play)
+
+def test_the_fullest_adventure_fits_on_its_screens(monkeypatch):
+    monkeypatch.setattr(adventure, "creature_emojis", {key: discord.PartialEmoji(name=f"den1_{key}", id=10 ** 18) for key in pet_creatures.CREATURES})
     monkeypatch.setattr(polls, "bar_emojis", {name[:-4]: f"<:{name[:-4]}:{10 ** 18}>" for name in os.listdir(polls.BAR_FOLDER)})
     everyone = [key for keys in pet_creatures.SETS.values() for key in keys]
-    full = make_pet(name="W" * 24, den=make_den(essence=1e60, total=1e60, rank=9, creatures={key: 20 for key in everyone}, found=everyone, pats=10 ** 9))
-    view = den.build_card(full, 10 ** 18)
+    full = make_pet(name="W" * 24, rank=9, open=10, bag_level=20, pets=owns("alley_cat", *everyone, level=44), needs=dict(HAPPY_NEEDS), materials={str(n): 10 ** 6 for n in range(1, 11)},
+                    eggs={str(n): 99 for n in range(1, 11)}, species="lord_of_shadows", team=["nine_tailed_kitsune", "blindfold_snow_leopard", "thunderclap_squirrel", "attendant_of_mysteries"])
+    for entry in full["pets"].values():
+        entry[1] = 5
+    view = adventure.build_card(full, 10 ** 18)
     assert view.content_length() <= 4000 and view.total_children_count <= 40
-    menus = [item for item in view.walk_children() if isinstance(item, den.DenMenu)]
-    assert [len(menu.item.options) for menu in menus] == [20, 20]
+    assert any(getattr(b, "action", None) == "advance" for b in view.walk_children())
+
+    async def screens():
+        for world, group, picked in ((0, "fog", None), (10, "arc", None), (4, "arc", "blindfold_snow_leopard"), (0, "fog", "lord_of_shadows")):
+            shown = await adventure.PetsView(None, full, world, group, picked).message("note " * 40)
+            assert len(shown["embed"]) <= 4096
+            for item in shown["view"].children:
+                if isinstance(item, discord.ui.Select):
+                    assert 1 <= len(item.options) <= 25 and all(len(o.description or "") <= 100 for o in item.options)
+                else:
+                    assert len(item.label) <= 80
+        assert len(adventure.SellView(None, full, [1, 10]).children) == 2
+    asyncio.run(screens())
+
+def test_team_pictures_of_every_world_are_gifs():
+    for world in range(1, 11):
+        team = [(key, pet_creatures.CREATURES[key].colors[0]) for key in list(pet_creatures.CREATURES)[world::60]][:1 + world % 5]
+        picture = pet_art.team_picture(world, tuple(team), world % 5, pet_art.MOODS[world % 3], "crown" if world % 2 else None)
+        assert picture.startswith(b"GIF89a") and picture.endswith(b"\x3b") and picture[6:10] == (640).to_bytes(2, "little") + (216).to_bytes(2, "little")
 
 def test_creature_pictures_are_uploaded_only_once(monkeypatch):
-    monkeypatch.setattr(den, "creature_emojis", {})
+    monkeypatch.setattr(adventure, "creature_emojis", {})
     on_discord = []
 
     async def create(name, image):
@@ -2439,6 +2545,6 @@ def test_creature_pictures_are_uploaded_only_once(monkeypatch):
         on_discord.append(Obj(name=name))
         return on_discord[-1]
     bot = MagicMock(fetch_application_emojis=AsyncMock(side_effect=lambda: list(on_discord)), create_application_emoji=AsyncMock(side_effect=create))
-    asyncio.run(den.upload_creature_emojis(bot))
-    asyncio.run(den.upload_creature_emojis(bot))
-    assert len(on_discord) == len(den.creature_emojis) == bot.create_application_emoji.await_count == 204
+    asyncio.run(adventure.upload_creature_emojis(bot))
+    asyncio.run(adventure.upload_creature_emojis(bot))
+    assert len(on_discord) == len(adventure.creature_emojis) == bot.create_application_emoji.await_count == 304

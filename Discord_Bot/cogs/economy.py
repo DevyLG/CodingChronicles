@@ -4,7 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from cogs import pet as pets
-from cogs import pet_den
+from cogs import pet_adventure
 from cogs.live import ActionError
 from cogs.logs import log_mod_action
 from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, truncate
@@ -20,7 +20,7 @@ NO_PINGS = discord.AllowedMentions.none()
 
 # --- The shop ---
 # Everybody buys hats and scenes for their own pet, and their names match cogs/pet_art.py.
-# The ones without a price are earned by advancing the den: see REWARDS in cogs/pet_den.py.
+# The ones without a price are earned by ranking up: see REWARDS in cogs/pet_adventure.py.
 # key -> (emoji, name, price, what it does)
 TREATS = {
     "feast": ("🍗", "Feast", 50, "Fills its food all the way"),
@@ -48,7 +48,7 @@ SCENES = {
     "throne": ("⭐", "Throne of Sequence 0", None, "Scene"),
 }
 GOODS = TREATS | HATS | SCENES
-EARNED_AT = {key: pet_den.RANKS[rank] for rank, key in pet_den.REWARDS.items()}
+EARNED_AT = {key: pet_adventure.RANKS[rank] for rank, key in pet_adventure.REWARDS.items()}
 
 def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str, str | None]:
     """Buys a treat, or buys, puts on or takes off a hat or scene. Returns (what happened, the new stage if the pet grew)."""
@@ -66,7 +66,7 @@ def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str,
         return f"{emoji} {pet['name']} took off the {name.lower()}.", None
     if key not in pet["owned"]:
         if price is None:
-            raise ActionError(f"🔒 The den has to reach {EARNED_AT[key]} for that.")
+            raise ActionError(f"🔒 You have to reach {EARNED_AT[key]} in `/adventure` for that.")
         pets.spend(wallet, price)
         pet["owned"].append(key)
     pet["hat" if key in HATS else "scene"] = key
@@ -155,7 +155,7 @@ class ShopView(SafeView):
         embed.add_field(name="Scenes", value=lines(SCENES))
         if self.roles:
             embed.add_field(name="Roles for you", value=truncate("\n".join(f"{role.mention} · {'✅' if role.id in self.owned_roles else f'{price:,} 🪙'}" for role, price in self.roles.items()), 1024), inline=False)
-        embed.set_footer(text="Hats and scenes are yours to keep. The ones with a lock are earned in /den.")
+        embed.set_footer(text="Hats and scenes are yours to keep. The ones with a lock are earned in /adventure.")
         return embed
 
     async def pick(self, interaction: discord.Interaction):
@@ -269,7 +269,7 @@ class EconomyCog(commands.Cog):
             ))
         embed.add_field(name="How to earn", inline=False, value=(
             f"Chatting: {CHAT_COINS} a minute\nVoice chat with others: {VOICE_COINS} every {VOICE_MINUTES} minutes\n"
-            f"Playing with your pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%}, and each rank of the den {pet_den.RANK_COINS:.0%}"
+            f"Playing with your pet: {pets.FINDS[0]} to {pets.FINDS[1]}\nA happy pet adds {pets.HAPPY_BONUS - 1:.0%}, and each rank in `/adventure` {pet_adventure.RANK_COINS:.0%}"
         ))
         await interaction.followup.send(embed=embed, ephemeral=True)
 

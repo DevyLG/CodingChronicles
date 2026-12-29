@@ -1054,6 +1054,53 @@ def draw_parts(b: Body):
         over.box(x - 5, top - 1, x + 5, top + 1, GOLD)
         for step in (-4, 0, 4):
             over.triangle((x + step, top - 5), (x + step - 1, top - 1), (x + step + 1, top - 1), GOLD)
+    if b.has("headband"):
+        band = b.eye_y - 6
+        over.box(x - wide + 1, band, x + wide - 1, band + 1, 0x3A4A7A)
+        over.box(x - 4, band - 1, x + 4, band + 2, STEEL)
+        over.box(x - 1, band, x + 1, band, 0x7F8CA8)
+        under.triangle((x + wide - 1, band), (x + wide + 7, band + 3 + b.bob), (x + wide + 6, band + 6 + b.bob), 0x3A4A7A)
+    if b.has("strawhat"):
+        over.oval(x, top + 2, wide + 5, 2, 0xF2CF77)
+        over.oval(x, top - 2, wide - 5, 4, 0xF2CF77)
+        over.box(x - wide + 5, top, x + wide - 5, top + 1, RUBY)
+    if b.has("chefhat"):
+        over.box(x - 5, top - 3, x + 5, top + 1, WHITE)
+        for step in (-5, 0, 5):
+            over.oval(x + step, top - 6, 4, 3, WHITE)
+        over.box(x - 5, top + 1, x + 5, top + 1, 0xC3CCDD)
+    if b.has("goggles"):
+        lens = b.eye_y - 6
+        over.box(x - wide + 1, lens, x + wide - 1, lens + 1, 0x4B304C)
+        for side in (-1, 1):
+            over.oval(x + side * 4, lens, 3, 2, GOLD)
+            over.oval(x + side * 4, lens, 2, 1, 0x8FE3FF)
+    if b.has("spiky"):
+        for step in range(-2, 3):
+            over.triangle((x + step * 4 - 4, top + 4), (x + step * 4 + 4, top + 4), (x + step * 5 + 2, top - 8 + abs(step) * 3), b.belly if b.eyes == OUTLINE else b.trim)
+    if b.has("ribbon"):
+        spot = x + wide - 4
+        for side in (-1, 1):
+            over.triangle((spot, top + 2), (spot + side * 6, top - 2), (spot + side * 6, top + 6), RUBY)
+        over.box(spot - 1, top + 1, spot + 1, top + 3, PINK)
+    if b.has("wand"):
+        edge = x - arm - 3
+        over.box(edge, GROUND - 14 + b.bob, edge, GROUND - 2, WHITE)
+        over.oval(edge, GROUND - 16 + b.bob, 2, 2, 0xFFE066)
+        over.dot(edge, GROUND - 19 + b.bob, 0xFFE066)
+    if b.has("bamboo"):
+        for step in range(3):
+            over.box(x - 7 + step * 5, b.eye_y + 6, x - 3 + step * 5, b.eye_y + 7, 0x7FC45A if step % 2 else 0x5F9F45)
+    if b.has("ball"):
+        spot = x + arm + 6
+        over.oval(spot, GROUND - 4 - b.bob * 3, 4, 4, 0xFFF6CF)
+        over.box(spot - 3, GROUND - 4 - b.bob * 3, spot + 3, GROUND - 4 - b.bob * 3, 0xE8963A)
+        over.box(spot, GROUND - 7 - b.bob * 3, spot, GROUND - 1 - b.bob * 3, 0xE8963A)
+    if b.has("haori"):  # A checkered jacket
+        for y in range(b.body_y - 2, GROUND - 1):
+            for step in range(b.body_w - 3, b.body_w + 1):
+                for side in (-1, 1):
+                    over.dot(x + side * step, y, 0x338F78 if (step // 2 + y // 2) % 2 else 0x2B3266)
     if b.has("flowers"):
         for number, (dx, dy) in enumerate(((-9, 3), (-3, 0), (5, 2), (10, 5), (0, 5))):
             over.oval(x + dx, top + dy, 1, 1, (PINK, WHITE, 0xFFE066)[number % 3])
@@ -1069,6 +1116,17 @@ def draw_parts(b: Body):
                     over.dot(ex + spot[0], ey + spot[1], GOLD)
         for step in range(5):  # Its chain
             over.dot(ex + 3 + step % 2, ey + 4 + step, GOLD)
+    if b.has("glasses"):
+        for side in (-1, 1):
+            ex = x + side * b.eye
+            for step in range(-3, 4):
+                for spot in ((step, -3), (step, 4), (-3, step), (3, step)):
+                    over.dot(ex + spot[0], b.eye_y + spot[1], 0x33304A if b.eyes == OUTLINE else 0xE9ECF7)
+    if b.has("visor"):
+        over.box(x - wide + 3, b.eye_y - 2, x + wide - 3, b.eye_y + 2, 0x33304A)
+        if not b.blink:
+            for side in (-1, 1):
+                over.box(x + side * b.eye - 1, b.eye_y - 1, x + side * b.eye + 1, b.eye_y + 1, 0x7FF3FF)
     if b.has("chains"):
         for step in range(-b.body_w - 1, b.body_w + 2):
             over.dot(x + step, GROUND - 10 + step // 2, STEEL if step % 3 else 0x7F8CA8)
@@ -1106,6 +1164,23 @@ def draw_parts(b: Body):
             for shade, size in ((0xF0582F, 1), (0xFFB43A, 0.6)):
                 base = b.head_y + 3
                 glow.triangle((x + step * (wide + 6) / 4 - 4 * size, base), (x + step * (wide + 6) / 4 + 4 * size, base), (x + step * (wide + 6) / 3.6, base - b.head_h * 0.5 - tall * size), shade)
+    if b.has("aura"):
+        for step in range(-4, 5):
+            tall = (8, 13, 10, 15)[(step + b.bob * 2) % 4]
+            for shade, size in ((0x7FD8FF if b.fur != COLORS["sun"][0] else 0xFFC93C, 1), (0xE3F7FF if b.fur != COLORS["sun"][0] else 0xFFF6CF, 0.5)):
+                base = b.head_y + 5
+                glow.triangle((x + step * (wide + 7) / 4 - 3 * size, base), (x + step * (wide + 7) / 4 + 3 * size, base), (x + step * (wide + 6) / 3.8, base - b.head_h * 0.6 - tall * size), shade)
+    if b.has("tails"):
+        fan = Grid()
+        for step in (-4, 4, -3, 3, -2, 2, -1, 1, 0):
+            tip = (x + step * (24 + b.stage) / 4, GROUND - 32 + step * step * 1.3 - (b.bob if step % 2 else 0))
+            for part in range(12):
+                fan.oval(x + (tip[0] - x) * part / 11, GROUND - 6 + (tip[1] - GROUND + 6) * part / 11, 2, 2, (b.fur if step % 2 else b.trim) if part < 9 else b.belly)
+        fan.outline()
+        glow.cells |= fan.cells
+    if b.has("orb"):
+        for size, shade in ((4, 0x3FC1D8), (3, 0x7FF3FF), (1, WHITE)):
+            glow.oval(x + arm + 6, b.head_y + 3 - b.bob * 2, size, size, shade)
     if b.has("moon"):
         full, bite = Grid(), Grid()
         blood = b.fur == COLORS["blood"][0]
@@ -1198,24 +1273,25 @@ def compress(pixels: bytes, bits: int) -> bytes:
         out.append(held & 255)
     return bytes(out)
 
-def write_gif(frames: list[tuple[list[list[int]], int]]) -> bytes:
+def write_gif(frames: list[tuple[list[list[int]], int]], scale: int = SCALE) -> bytes:
     """frames: [(rows of colors, how long it shows in 1/100 s)]. Loops forever."""
     colors = sorted({color for rows, _ in frames for row in rows for color in row})
     bits = max(2, (len(colors) - 1).bit_length())
     number = {color: index for index, color in enumerate(colors)}
     palette = b"".join(color.to_bytes(3, "big") for color in colors).ljust(3 << bits, b"\0")
 
-    gif = bytearray(b"GIF89a" + struct.pack("<HHBBB", WIDTH * SCALE, HEIGHT * SCALE, 0xF0 | bits - 1, 0, 0) + palette)
+    height, width = len(frames[0][0]), len(frames[0][0][0])
+    gif = bytearray(b"GIF89a" + struct.pack("<HHBBB", width * scale, height * scale, 0xF0 | bits - 1, 0, 0) + palette)
     gif += b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0"
     before = None
     for rows, duration in frames:
         # Only the part that changed since the last frame
-        changed = [(x, y) for y in range(HEIGHT) for x in range(WIDTH) if before is None or rows[y][x] != before[y][x]] or [(0, 0)]
+        changed = [(x, y) for y in range(height) for x in range(width) if before is None or rows[y][x] != before[y][x]] or [(0, 0)]
         left, right = min(x for x, _ in changed), max(x for x, _ in changed) + 1
         top, bottom = min(y for _, y in changed), max(y for _, y in changed) + 1
-        pixels = b"".join(b"".join(bytes([number[color]]) * SCALE for color in row[left:right]) * SCALE for row in rows[top:bottom])
+        pixels = b"".join(b"".join(bytes([number[color]]) * scale for color in row[left:right]) * scale for row in rows[top:bottom])
         gif += b"\x21\xF9\x04\x04" + struct.pack("<H", duration) + b"\0\0"
-        gif += b"\x2C" + struct.pack("<HHHHB", *(value * SCALE for value in (left, top, right - left, bottom - top)), 0) + bytes([bits])
+        gif += b"\x2C" + struct.pack("<HHHHB", *(value * scale for value in (left, top, right - left, bottom - top)), 0) + bytes([bits])
         data = compress(pixels, bits)
         for start in range(0, len(data), 255):
             block = data[start:start + 255]
@@ -1230,6 +1306,159 @@ def pet_picture(species: str, color: str, stage: int, mood: str, hat: str | None
     slow = 90 if mood == "sad" else 45
     beats = ((0, False, slow), (1, False, slow), (0, False, slow), (1, True, 18), (1, False, slow))
     return write_gif([(draw_frame(species, color, stage, mood, hat, scene, bob, blink), duration) for bob, blink, duration in beats])
+
+# --- A team on an adventure ---
+
+WIDE = 160
+FLOOR = GROUND - 5
+
+def stripes(grid: Grid, *bands):
+    for y in range(FLOOR):
+        grid.box(0, y, WIDE - 1, y, bands[y * len(bands) // FLOOR])
+
+def ground(grid: Grid, color: int, spots: int):
+    grid.box(0, FLOOR, WIDE - 1, HEIGHT - 1, color)
+    for number in range(22):
+        grid.box(number * 37 % WIDE, FLOOR + 2 + number * 5 % 9, number * 37 % WIDE + 2, FLOOR + 2 + number * 5 % 9, spots)
+
+def scatter(grid: Grid, color: int, count: int = 26, low: int = 30):
+    for number in range(count):
+        grid.dot(number * 61 % WIDE, (number * number * 7 + 3) % low, color)
+
+def harbor(grid: Grid):
+    stripes(grid, 0x4B5478, 0x5F6A90, 0x7B86A8, 0x99A2BD)
+    grid.box(0, 30, WIDE - 1, FLOOR, 0x3E5F80)
+    for x, tall in ((12, 26), (54, 18), (100, 22), (146, 28)):
+        grid.box(x, FLOOR - tall, x + 1, FLOOR, 0x33304A)
+        grid.oval(x, FLOOR - tall - 1, 5, 4, 0x8D8860)
+        grid.oval(x, FLOOR - tall - 1, 2, 2, 0xFFE08A)
+    grid.triangle((70, 12), (70, 29), (86, 29), 0xDDE1EE)
+    grid.box(62, 30, 88, 33, 0x74452A)
+    ground(grid, 0x7A5A42, 0x5F4432)
+
+def mushrooms(grid: Grid):
+    stripes(grid, 0x1F3A3D, 0x285049, 0x346655, 0x43795D)
+    for x, tall, wide, color in ((14, 24, 13, 0xD0587F), (42, 14, 8, 0xE8963A), (82, 28, 15, 0x9C4F96), (118, 16, 9, 0xD0587F), (146, 26, 13, 0xE8963A)):
+        grid.box(x - 2, FLOOR - tall, x + 2, FLOOR, 0xE8E0CC)
+        grid.oval(x, FLOOR - tall, wide, 6, color)
+        grid.box(x - wide, FLOOR - tall + 3, x + wide, FLOOR - tall + 6, 0x2F5E52)
+        sprinkle(grid, [(x + dx, FLOOR - tall + dy) for dx, dy in ((-wide // 2, -2), (0, -4), (wide // 2, -2))], WHITE)
+        grid.box(x - 2, FLOOR - tall + 3, x + 2, FLOOR, 0xE8E0CC)
+    scatter(grid, 0xB8F7A0, 18, 40)
+    ground(grid, 0x4F6B35, 0x7D9950)
+
+def dunes(grid: Grid):
+    stripes(grid, 0xE58A5B, 0xF0A66B, 0xF7C486, 0xFBDDA6)
+    grid.oval(128, 12, 7, 7, 0xFFF3C4)
+    for x, wide, tall in ((20, 50, 12), (90, 60, 16), (150, 40, 11)):
+        grid.oval(x, FLOOR + 4, wide, tall, 0xDDB072)
+    for x in range(44, 90, 8):  # Ribs of something big
+        grid.box(x, 18 + abs(x - 66) // 4, x + 1, FLOOR, 0xF7F0DC)
+        grid.box(x + 2, 17 + abs(x - 66) // 4, x + 4, 18 + abs(x - 66) // 4, 0xF7F0DC)
+    ground(grid, 0xE8C98A, 0xC79B63)
+
+def library(grid: Grid):
+    stripes(grid, 0x5B7FA6, 0x7199BD, 0x8CB3D1, 0xA9CBE0)
+    for x in (4, 36, 98, 130):
+        grid.box(x, 6, x + 26, FLOOR, 0x4A6485)
+        for row in range(4):
+            for book in range(8):
+                grid.box(x + 2 + book * 3, 9 + row * 9, x + 3 + book * 3, 14 + row * 9, (0xE3F3FF, 0xB5E3F2, 0x9C4F96, 0x3D6FC4)[(book * 3 + row) % 4])
+    for x in range(2, WIDE, 11):
+        grid.triangle((x - 2, 0), (x + 2, 0), (x, 5 + x % 7), 0xE8F7FF)
+    ground(grid, 0xE4F1F8, 0xB5D5E6)
+
+def caldera(grid: Grid):
+    stripes(grid, 0x2A1420, 0x451B24, 0x6E2828, 0x9C3F2C)
+    for x, wide, top in ((30, 34, 12), (118, 44, 7)):
+        grid.triangle((x, top), (x - wide, FLOOR), (x + wide, FLOOR), 0x351A22)
+        grid.triangle((x, top), (x - 5, top + 6), (x + 5, top + 6), 0xFF8A3C)
+        for step in range(top + 5, FLOOR):
+            grid.box(x + step % 5 - 2, step, x + step % 5 - 1, step, 0xFF5B36)
+    scatter(grid, 0xFFB43A, 24, 38)
+    ground(grid, 0x44242A, 0xFF7A3A)
+
+def cathedral(grid: Grid):
+    stripes(grid, 0x12405A, 0x174F69, 0x1E6079, 0x2A748A)
+    for x in (18, 80, 142):
+        grid.box(x - 11, 14, x + 11, FLOOR, 0x2B4F66)
+        grid.triangle((x, 1), (x - 11, 14), (x + 11, 14), 0x2B4F66)
+        grid.oval(x, 18, 5, 5, 0x7FF3E0)
+        grid.oval(x, 18, 3, 3, 0xF29BB7)
+        grid.box(x - 4, 29, x + 4, FLOOR, 0x123247)
+    for number in range(16):
+        grid.oval(number * 47 % WIDE, number * 13 % 36 + 2, number % 2, number % 2, 0x9DE8F2)
+    ground(grid, 0x3C6E6A, 0xF47F72)
+
+def festival(grid: Grid):
+    stripes(grid, 0x1D2148, 0x2B2B62, 0x453A7C, 0x6A4C93)
+    scatter(grid, 0xFFF3C4, 24, 26)
+    grid.oval(80, 11, 8, 8, 0xFFF3C4)
+    for x in range(6, WIDE, 18):
+        grid.oval(x, 14 + abs(x - 80) // 8, 4, 4, 0xFF6B4A)
+        grid.box(x - 1, 12 + abs(x - 80) // 8, x + 1, 15 + abs(x - 80) // 8, 0xFFE08A)
+    for x in (22, 138):
+        for side in (-8, 8):
+            grid.box(x + side - 1, 20, x + side + 1, FLOOR, 0xD0463F)
+        grid.box(x - 14, 17, x + 14, 19, 0xD0463F)
+        grid.box(x - 10, 24, x + 10, 25, 0xD0463F)
+    ground(grid, 0x4A3F6B, 0xF29BB7)
+
+def shattered(grid: Grid):
+    stripes(grid, 0x7FB9F0, 0x9ACCF5, 0xB9DFFA, 0xDDF1FD)
+    for x, y, wide in ((22, 20, 14), (76, 11, 11), (128, 23, 16)):
+        grid.triangle((x - wide, y), (x + wide, y), (x, y + 13), 0x8A7A9C)
+        grid.oval(x, y, wide, 2, 0x7DBF62)
+    for x, y in ((48, 30), (100, 33), (4, 36), (152, 9)):
+        grid.oval(x, y, 9, 2, WHITE)
+    for start in (40, 110):  # Cracks
+        for step in range(14):
+            grid.dot(start + step + step % 3, 2 + step, 0x4B5FA8)
+    ground(grid, 0xF3F6FC, 0xC3CCDD)
+
+def tower(grid: Grid):
+    stripes(grid, 0x26101C, 0x431626, 0x6B1D30, 0x8F2B3C)
+    grid.oval(34, 12, 7, 7, 0xFF8A8A)
+    grid.box(96, 0, 124, FLOOR, 0x2B0F1B)
+    for y in range(3, FLOOR, 9):
+        grid.box(99, y, 121, y, 0x45182A)
+        grid.box(108, y + 2, 111, y + 5, 0xFFD257)
+    for x, tall in ((8, 14), (18, 9), (58, 12), (68, 18), (140, 16), (152, 10)):
+        grid.triangle((x, FLOOR - tall), (x - 4, FLOOR), (x + 4, FLOOR), 0xE0475B)
+        grid.triangle((x, FLOOR - tall), (x, FLOOR), (x + 4, FLOOR), 0xA82A44)
+    ground(grid, 0x3A1524, 0xE0475B)
+
+def dreams(grid: Grid):
+    stripes(grid, 0x120E26, 0x241A4A, 0x463080, 0x8656B0)
+    scatter(grid, WHITE, 44, 40)
+    for x, y, size, color in ((26, 13, 8, 0xF29BB7), (128, 10, 6, 0x7FF3FF), (92, 20, 3, 0xFFE066)):
+        grid.oval(x, y, size, size, color)
+        grid.box(x - size - 4, y, x + size + 4, y, WHITE)
+    ground(grid, 0xC9A6FF, WHITE)
+
+BACKDROPS = (harbor, mushrooms, dunes, library, caldera, cathedral, festival, shattered, tower, dreams)
+
+@functools.lru_cache(maxsize=64)
+def team_picture(world: int, team: tuple[tuple[str, str], ...], stage: int, mood: str, hat: str | None) -> bytes:
+    """The team walking through a world, as an animated GIF. team: (species, color), with the main pet first."""
+    count = len(team)
+    # The main pet walks in front, in the middle
+    places = sorted(range(count), key=lambda place: abs(place - (count - 1) / 2))
+    frames = []
+    for beat in range(2):
+        picture = Grid()
+        BACKDROPS[world - 1](picture)
+        for number in reversed(range(count)):
+            species, color = team[number]
+            middle = round(WIDE * (places[number] + 0.5) / count)
+            size = min(2, stage) if number == 0 else 1
+            pet = draw_pet(species, color, size, mood if number == 0 else "happy", hat if number == 0 else None, (beat + number) % 2, False)
+            drop = 3 if number == 0 else 0
+            picture.oval(middle, GROUND + 1 + drop, SIZES[size][2] + 4, 1, OUTLINE)
+            for (x, y), shade in pet.cells.items():
+                picture.dot(x - CENTER + middle, y + drop, shade)
+        frames.append(([[picture.cells.get((x, y), OUTLINE) for x in range(WIDE)] for y in range(HEIGHT)], 45))
+    return write_gif(frames, 4)
 
 @functools.lru_cache(maxsize=None)
 def portrait(species: str) -> bytes:

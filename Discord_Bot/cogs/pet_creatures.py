@@ -11,7 +11,7 @@ class Creature(NamedTuple):
     colors: tuple       # The first one is used for its small picture
     parts: tuple        # Details for the painter
 
-WORLDS = {"fog": ("🌫️", "The Gray Fog"), "realm": ("🌑", "The Dream Realm")}
+WORLDS = {"fog": ("🌫️", "The Gray Fog"), "realm": ("🌑", "The Dream Realm"), "arc": ("🌸", "The Endless Arc")}
 TIERS = 10
 # Each set of ten, in the order they are listed below
 RARITIES = ("common",) * 5 + ("rare",) * 3 + ("legendary",) * 2
@@ -250,6 +250,119 @@ Weaver of Fate: spider night runes halo
 Lord of Shadows: robe night crownlet flames sword
 """
 
+# The animals of this group are our own. They nod to what happens in popular anime, and never copy a character
+ARC = """
+Dumpling Hamster: beast cream round puff chefhat
+Shrine Cat: beast paper pointy muzzle cat collar
+Volley Chick: bird raven ball
+Academy Pup: beast sky floppy muzzle whip ribbon
+Ramen Raccoon: beast walnut round muzzle brush mask scarf
+Bamboo Rabbit: beast rose long puff bamboo
+Goggle Gecko: axolotl mint goggles
+Idol Songbird: bird rose ribbon stars
+Ninja Fox Kit: beast ember pointy muzzle brush headband
+Straw Hat Monkey: beast oak round muzzle whip strawhat
+
+Rooftop Sparrow: bird walnut scarf
+Slingshot Tanuki: beast rust round muzzle brush mask goggles
+Shuriken Mouse: beast ash round muzzle whip headband
+Koi Racer: fish coral goggles
+Study Hall Owl: bird fog tufts wideeyes glasses
+Alchemist Lion Cub: beast sun round mane runes
+Esper Kitten: beast grape pointy muzzle cat orb
+Drift Ferret: beast cream round muzzle brush goggles scarf
+Thunderclap Squirrel: beast storm pointy muzzle brush lightning sword
+Magical Lamb: beast rose floppy puff ribbon wand stars
+
+Ghost Hunter Pup: beast onyx floppy muzzle whip sword
+Tennis Penguin: bird ink ball
+Gravity Goldfish: fish ember orb
+Hot Spring Capybara: beast oak round muzzle flowers
+Mecha Beetle: crab silver visor
+Water Blade Otter: beast sky round muzzle whip haori sword
+Three Blade Shark: fish moss blades sword
+Notebook Bat: bat onyx book
+Little Hero Hare: beast moss long muzzle puff scarf lightning
+Blindfold Snow Leopard: beast silver pointy muzzle cat blindfold aura
+
+Flower Card Crane: bird paper crest flowers
+Tiny Detective Shiba: beast gold pointy muzzle brush glasses collar
+Reborn Jellyfish: squid sky glow
+Boxing Joey: beast rust long muzzle whip headband
+Kitchen Piglet: beast rose floppy muzzle whip chefhat
+Buzzsaw Beaver: beast walnut round muzzle tusks blades
+Wall Scout Swallow: bird moss cape blades
+Time Leap Tabby: beast coral pointy muzzle cat clocks
+Golden Aura Monkey: beast sun round muzzle whip spiky aura
+Odd Jobs Samurai Pup: beast silver floppy muzzle puff haori sword
+
+Shy Guitar Gerbil: beast plum round muzzle whip ribbon
+Dojo Panda: beast ink round muzzle mask headband bamboo
+Dunking Red Panda: beast ember round muzzle brush mask ball
+Poolside Dolphin: fish sky ball
+Skating Swan: bird paper crownlet
+Guild Salamander: axolotl coral scarf flames
+Twin Blade Boar: beast storm pointy muzzle tusks blades
+Caped Hero Tortoise: turtle sun cape
+Moonfang Wolf: beast onyx pointy muzzle brush spiky sword moon
+Steel Arm Lion: beast gold round mane visor runes
+
+Wall Breaker Bear: beast rust round muzzle spikes
+Forest Spirit Deer: beast moss long antlers flowers
+Delivery Kitten: beast onyx pointy muzzle cat ribbon featherwings
+Hunter Exam Badger: beast ash round muzzle brush goggles collar
+Virtual Hedgehog: beast ink round muzzle spikes sword
+Card Catcher Owl: bird rose tufts wideeyes wand ribbon
+Midnight Cafe Weasel: beast paper round muzzle brush monocle scarf
+Elder Mage Goat: beast paper floppy ram wand
+Blazing Heart Owl: bird lava tufts flames haori sword
+Devil Contract Fox: beast blood pointy muzzle brush horns chains
+
+Robot Rhino: beast silver round muzzle visor horns
+Bounty Hunter Coyote: beast sand pointy muzzle brush strawhat scarf
+Bathhouse Toad: slime moss ribbon
+Shogi Tortoise: turtle oak glasses book
+Gate Gecko: axolotl fog runes
+Sand Ninja Tanuki: beast sand round muzzle brush mask headband runes
+Exorcist Rook: bird night chains halo
+Puppet Master Spider: spider ash strings
+Fire Fist Phoenix: bird lava featherwings flames
+Moon Princess Rabbit: beast paper long puff moon crownlet wand
+
+Black Sword Bull: beast onyx floppy horns sword cape
+Night Class Bat: bat plum glasses
+Dungeon Cook Armadillo: turtle sand chefhat
+Right Hand Octopus: squid coral manyeyes
+Masquerade Meerkat: beast sand round muzzle mask ribbon cape
+Threadmoon Spider: spider paper moon strings
+Bizarre Peacock: bird plum crest stars crownlet
+Flame Colonel Panther: beast night pointy muzzle cat flames collar
+Seven Wish Serpent: serpent toxic antlers orb halo
+Cursed King Tiger: beast blood round muzzle whip manyeyes crownlet
+
+Purple Unit Stag: beast plum long antlers visor
+Psychic Badger: beast onyx round muzzle orb aura
+Wandering Moth Healer: moth moss book
+Battleship Whale: fish granite pipes lightning
+Demon Lord Kid: beast dusk floppy ram cape
+Shadow Army Panther: beast shadow pointy muzzle cat blades aura
+Frozen Moon Crane: bird frost crest moon sword
+Masked Strategist Cobra: serpent grape monocle cape
+Nine Tailed Kitsune: beast ember pointy muzzle tails runes
+Rumbling Bear: beast rust round muzzle spiky spikes lightning
+
+Mountain Sage Toad: slime toxic horns book
+Celestial Koi: fish gold stars halo
+Zodiac Ox: beast sand floppy horns runes
+Thousand Crane Spirit: bird paper featherwings flowers halo
+Thunder God Weasel: beast storm round muzzle brush blades lightning
+Galaxy Wolf: beast night pointy muzzle brush stars aura
+Infinite Sky Owl: bird sky tufts wideeyes orb halo
+Demon King Lion: beast onyx round mane horns flames crownlet
+Sun God Monkey: beast paper round muzzle whip strawhat aura halo
+Silver Instinct Dragon: dragon silver spiky aura stars
+"""
+
 def read(text: str, world: str | None) -> dict[str, Creature]:
     creatures = {}
     for index, line in enumerate(line for line in text.splitlines() if line):
@@ -262,9 +375,9 @@ def read(text: str, world: str | None) -> dict[str, Creature]:
     return creatures
 
 STARTING = read(STARTERS, None)
-CREATURES = STARTING | read(FOG, "fog") | read(REALM, "realm")
+CREATURES = STARTING | read(FOG, "fog") | read(REALM, "realm") | read(ARC, "arc")
 # What an egg can hatch into: the starters and a few that are easy to like
-EGGS = (*STARTING, "monocle_crow", "seer_hound", "fog_dweller", "paper_figurine", "shadow_serpent", "dream_steed", "stone_saint", "marvelous_chest")
+EGGS = (*STARTING, "monocle_crow", "seer_hound", "fog_dweller", "paper_figurine", "shadow_serpent", "dream_steed", "stone_saint", "marvelous_chest", "shrine_cat", "dumpling_hamster", "bamboo_rabbit", "ninja_fox_kit")
 
 # (world, tier) -> the ten creatures
 SETS: dict[tuple[str, int], list[str]] = {}
