@@ -17,7 +17,7 @@
 - **JSON Persistence**: If external JSON files (like `siege_data.json`) are modified, writes must be atomic using `tempfile.NamedTemporaryFile` + `os.replace()` protected by an `asyncio.Lock()`. The feature that uses the file loads and saves it, and never saves over a file it could not read.
 
 ## 3. Slash Commands & Permissions (`cogs/`)
-- **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Shared code without one (`utils.py`, `logs.py`, `live.py`, `players.py`) is listed in `NOT_FEATURES` in `main.py`. Do not put `utils.py` logic into a Cog class.
+- **Cog Structure**: Every feature belongs in its own modular file under `cogs/` with an `async def setup(bot):` entrypoint. Shared code without one (`utils.py`, `logs.py`, `live.py`, `players.py`, `pet_art.py`) is listed in `NOT_FEATURES` in `main.py`. Do not put `utils.py` logic into a Cog class.
 - **One Checkpoint**: `cogs/checkpoint.py` passes every message, edit and new member to the features in a fixed order, and stops at the first one that deals with it. Never add your own `on_message`, `on_raw_message_edit` or `on_member_join` listener to delete, punish or greet: write a method that returns whether it dealt with it, and add it to the lists at the top of that file. Listeners that only watch, like the audit log and raid counting, are fine.
 - **Mutes**: All of it lives in `cogs/mutes.py`. Other features use its `mute()` and `unmute()`, which do every step (timeout, voice, timer) and say what worked, and `bot.is_muted()`.
 - **Context Decorators**: Every `@app_commands.command` MUST explicitly declare install and context scopes:
@@ -52,4 +52,5 @@
 - **Console Output**: Use `logging.getLogger("bot.<feature>")`, never `print()`.
 - **Tests**: `python -m pytest` in this folder runs `test_bot.py` against made-up servers. It never uses the real token or database. Add a failing test before fixing a bug.
 - **Players**: Who is in a squad or tournament, typed-in names and the Edit Players form live in `cogs/players.py`.
+- **Pet and Coins**: The pet's rules and card live in `cogs/pet.py`, everything about coins in `cogs/economy.py`, and the pictures in `cogs/pet_art.py`. Coins and the pet change only inside `db.async_visit_pet(...)`, `async_add_coins(...)` or `async_pay(...)`, so nobody can spend the same coins twice. Nothing is earned in a server until staff hatch a pet there.
 - **Shared Helpers**: Parse durations, colors and name lists with the helpers in `cogs/utils.py`.

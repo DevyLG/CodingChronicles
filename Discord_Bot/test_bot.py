@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import announcements, antispam, autoroles, checkpoint, giveaways, players, polls, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import announcements, antispam, autoroles, checkpoint, economy, giveaways, pet, pet_art, players, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -1917,3 +1917,278 @@ def test_deleting_a_poll_message_forgets_the_poll(tmp_path):
         await screen.bot.db.async_forget_messages({555})
         assert await screen.state() is None
     with_poll(tmp_path, play)
+
+
+# --- Server pet & coins ---
+
+NOW = 1_800_000_000
+
+def make_pet(**changes):
+    return pet.new_pet("Biscuit", NOW) | {"species": "cat", "color": "sky"} | changes
+
+def purse(coins=0):
+    return {"coins": coins, "daily_at": 0, "streak": 0}
+
+class PetScreen:
+    """A server with a pet, where people use commands and press the buttons on its card."""
+    def __init__(self, bot, guild):
+        self.bot, self.guild = bot, guild
+        self.card = self.picture = self.shop = None
+        self.public = []
+
+    def show(self, *args, view=None, file=None, attachments=None, ephemeral=False, embed=None, **kwargs):
+        if isinstance(view, discord.ui.LayoutView):
+            assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
+            self.card, self.picture = view, file or attachments[0]
+        elif view is not None:
+            self.shop = Obj(view=view, embed=embed)
+        elif not ephemeral:
+            self.public.append(args[0])
+
+    def person(self, member):
+        interaction = make_interaction(self.bot, member.id)
+        interaction.user, interaction.guild = member, self.guild
+        interaction.response.is_done = MagicMock(return_value=False)
+        interaction.followup.send.side_effect = self.show
+        interaction.edit_original_response = AsyncMock(side_effect=self.show)
+        return interaction
+
+    async def use(self, name, member, *options):
+        interaction = self.person(member)
+        cog, callback = command(self.bot, name)
+        await callback(cog, interaction, *options)
+        return interaction
+
+    async def press(self, action, member):
+        interaction = self.person(member)
+        interaction.response.is_done.return_value = True
+        await next(b for b in self.card.walk_children() if getattr(b, "action", None) == action).callback(interaction)
+        return interaction
+
+    async def offer(self, member, key):
+        """Picks something in the shop. Returns the button that buys it."""
+        await self.use("shop", member)
+        self.shop.view.menu._values = [key]
+        await self.shop.view.pick(self.person(member))
+        return self.shop.view.children[1]
+
+    async def buy(self, member, key):
+        await self.offer(member, key)
+        await self.shop.view.confirm(self.person(member))
+        return self.shop.embed.description
+
+    async def coins(self, member):
+        return (await self.bot.db.async_get_wallet(GUILD, member.id))["coins"]
+
+def with_pet(tmp_path, play, hatch=True):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            guild = make_guild()
+            owner, friend = make_member(guild, 10), make_member(guild, 11)
+            guild.owner_id = owner.id
+            screen = PetScreen(bot, guild)
+            if hatch:
+                await bot.hatch_pet(GUILD, make_pet(born=int(time.time()), at=int(time.time())))
+                await screen.use("pet", friend)
+            await play(screen, owner, friend)
+    asyncio.run(run())
+
+def test_needs_go_down_with_time_but_a_pet_never_dies():
+    p = make_pet(needs={"food": 100, "fun": 100, "clean": 100})
+    assert pet.mood(p) == "happy"
+    pet.catch_up(p, NOW + 24 * 3600)
+    assert round(p["needs"]["food"]) == 50 and round(p["needs"]["clean"]) == 75
+    pet.catch_up(p, NOW + 10 * 86400)
+    assert set(p["needs"].values()) == {0} and pet.mood(p) == "sad"
+    pet.catch_up(p, NOW)  # A clock that jumps back changes nothing
+    assert p["at"] == NOW + 10 * 86400
+
+def test_care_costs_coins_and_a_full_pet_takes_nothing():
+    p, w = make_pet(), purse(40)
+    pet.care(p, w, USER, "feed", NOW)
+    assert w["coins"] == 25 and p["needs"]["food"] == 85 and p["xp"] == 25
+    pet.care(p, w, USER, "feed", NOW)
+    with pytest.raises(pet.ActionError, match="full"):
+        pet.care(p, w, USER, "feed", NOW)
+    assert w["coins"] == 10 and p["xp"] == 40  # Only 15 more fit
+    p["needs"]["food"] = 0
+    with pytest.raises(pet.ActionError, match="costs 15"):
+        pet.care(p, w, USER, "feed", NOW)
+
+def test_playing_is_free_and_pays_once_every_two_hours():
+    p, w = make_pet(), purse()
+    pet.care(p, w, USER, "play", NOW)
+    assert pet.FINDS[0] <= w["coins"] <= round(pet.FINDS[1] * pet.HAPPY_BONUS)
+    with pytest.raises(pet.ActionError, match="break"):
+        pet.care(p, w, USER, "play", NOW + 60)
+    pet.care(p, w, 99, "play", NOW + 60)
+    pet.care(p, w, USER, "play", NOW + pet.PLAY_WAIT)
+
+def test_a_pet_grows_and_a_happy_one_raises_what_people_earn():
+    p = make_pet(xp=140, needs={"food": 50, "fun": 75, "clean": 75})
+    assert pet.with_bonus(p, 100) == 100
+    assert pet.care(p, purse(100), USER, "feed", NOW)[1] == "Kid"
+    assert pet.with_bonus(p, 100) == 125
+
+def test_daily_coins_grow_with_a_streak_and_a_missed_day_ends_it():
+    p, w, day = make_pet(), purse(), 86400
+    assert [economy.claim_daily(p, w, NOW + n * day) for n in range(9)] == [100, 110, 120, 130, 140, 150, 160, 160, 160]
+    with pytest.raises(economy.ActionError, match="already"):
+        economy.claim_daily(p, w, NOW + 8 * day + 3600)
+    assert economy.claim_daily(p, w, NOW + 11 * day) == 100
+
+def test_hats_are_bought_once_and_can_be_switched():
+    p, w = make_pet(), purse(450)
+    economy.buy(p, w, USER, "party", NOW)
+    economy.buy(p, w, USER, "bow", NOW)
+    assert p["hat"] == "bow" and w["coins"] == 0
+    economy.buy(p, w, USER, "party", NOW)
+    assert p["hat"] == "party"
+    economy.buy(p, w, USER, "party", NOW)
+    assert p["hat"] is None
+
+def test_everything_in_the_shop_can_be_drawn():
+    assert set(economy.HATS) == set(pet_art.HATS) and set(economy.SCENES) == set(pet_art.SCENES) == set(pet_art.SHADOWS)
+    assert len(pet.STAGES) == len(pet_art.SIZES)
+    assert len(economy.GOODS) + economy.MAX_ROLES <= 25
+    for number, (species, color) in enumerate((s, c) for s in pet_art.SPECIES for c in pet_art.COLORS):
+        hat = [None, *pet_art.HATS][number % 7]
+        picture = pet_art.pet_picture(species, color, number % 5, pet_art.MOODS[number % 3], hat, list(pet_art.SCENES)[number % 5])
+        assert picture.startswith(b"GIF89a") and picture.endswith(b"\x3b")
+
+def test_nothing_happens_in_a_server_until_staff_hatch_a_pet(tmp_path):
+    async def play(screen, owner, friend):
+        await happens(screen.bot, "on_message", make_message(friend, make_channel(), "hello"))
+        assert await screen.coins(friend) == 0
+        refused = await screen.use("pet", friend)
+        assert "no pet yet" in refused.response.send_message.call_args.args[0]
+        # Commands about coins say so once, without a second reply about permissions
+        asked = screen.person(friend)
+        asked.response.send_message.side_effect = lambda *a, **k: asked.response.is_done.configure_mock(return_value=True)
+        cog, _ = command(screen.bot, "daily")
+        assert not await cog.interaction_check(asked)
+        await screen.bot.tree.on_error(asked, discord.app_commands.CheckFailure())
+        assert asked.response.send_message.call_count == 1 and not asked.followup.send.called
+
+        form = (await screen.use("pet", owner)).response.send_modal.call_args.args[0]
+        form.pet_name._value = "**Biscuit** <@1>"
+        await form.on_submit(screen.person(owner))
+        assert "Biscuit @1" in json.dumps(screen.card.to_components())
+        await form.on_submit(screen.person(owner))  # The form was open twice
+        await happens(screen.bot, "on_message", make_message(friend, make_channel(), "hello"))
+        assert await screen.coins(friend) == economy.CHAT_COINS
+    with_pet(tmp_path, play, hatch=False)
+
+def test_chatting_pays_once_a_minute_and_never_for_removed_messages(tmp_path):
+    async def play(screen, owner, friend):
+        await screen.bot.add_to("blocked_words", GUILD, "badword")
+        await happens(screen.bot, "on_message", make_message(friend, make_channel(), "badword"))
+        assert await screen.coins(friend) == 0
+        for _ in range(3):
+            await happens(screen.bot, "on_message", make_message(friend, make_channel(), "hello"))
+        assert await screen.coins(friend) == economy.CHAT_COINS
+    with_pet(tmp_path, play)
+
+def test_voice_pays_only_people_who_are_together(tmp_path):
+    async def play(screen, owner, friend):
+        loner, deaf = make_member(screen.guild, 12), make_member(screen.guild, 13)
+        for member in (owner, friend, loner, deaf):
+            member.voice = Obj(self_deaf=member is deaf, deaf=False)
+        screen.guild.voice_channels = [Obj(members=[owner, friend, deaf]), Obj(members=[loner])]
+        screen.guild.afk_channel = None
+        await screen.bot.get_cog("EconomyCog").earn_from_voice(screen.guild)
+        assert [await screen.coins(m) for m in (owner, friend, loner, deaf)] == [economy.VOICE_COINS] * 2 + [0, 0]
+    with_pet(tmp_path, play)
+
+def test_raising_a_pet_from_its_card(tmp_path):
+    async def play(screen, owner, friend):
+        poor = await screen.press("feed", friend)
+        assert "costs 15" in poor.followup.send.call_args.args[0]
+        await screen.use("daily", friend)
+        assert "**100**" in screen.public[-1]
+        before = screen.picture
+        # Many people press at the same time
+        await asyncio.gather(*(screen.press("feed", friend) for _ in range(6)))
+        saved = await screen.bot.db.async_get_pet(GUILD)
+        assert await screen.coins(friend) == 70 and round(saved["needs"]["food"]) == 100
+        assert screen.picture is not before and screen.picture.filename == "pet.gif"
+        assert "Best friend: <@11>" in json.dumps(screen.card.to_components(), ensure_ascii=False)
+
+        def almost_grown(p, w):
+            p["xp"] = 145
+        await screen.bot.db.async_visit_pet(GUILD, friend.id, almost_grown)
+        await screen.press("wash", friend)
+        assert "grew up! It's a **Kid**" in screen.public[-1]
+    with_pet(tmp_path, play)
+
+def test_only_staff_can_rename_the_pet(tmp_path):
+    async def play(screen, owner, friend):
+        await screen.use("pet", friend, "Stinky")
+        assert (await screen.bot.db.async_get_pet(GUILD))["name"] == "Biscuit"
+        await screen.use("pet", owner, "Waffle")
+        assert "Waffle" in json.dumps(screen.card.to_components())
+    with_pet(tmp_path, play)
+
+def test_shopping_for_the_pet(tmp_path):
+    async def play(screen, owner, friend):
+        await screen.bot.db.async_add_coins(GUILD, [friend.id], 1000)
+        assert "wearing the party hat" in await screen.buy(friend, "party")
+        assert "need 500 more" in (await screen.offer(owner, "beach")).label
+        await screen.buy(owner, "beach")
+        assert (await screen.bot.db.async_get_pet(GUILD))["scene"] == "meadow"  # The owner had no coins
+        # Two people buy the same hat from shops that were opened before
+        await screen.use("shop", friend)
+        shop = screen.shop.view
+        shop.menu._values = ["bow"]
+        await shop.pick(screen.person(friend))
+        shop = screen.shop.view
+        await asyncio.gather(shop.confirm(screen.person(friend)), shop.confirm(screen.person(friend)))
+        assert await screen.coins(friend) == 550 and (await screen.bot.db.async_get_pet(GUILD))["hat"] == "bow"
+    with_pet(tmp_path, play)
+
+def test_a_role_from_the_shop_costs_nothing_if_discord_refuses_it(tmp_path):
+    async def play(screen, owner, friend):
+        role = Role("VIP", 5)
+        screen.guild.get_role = {5: role}.get
+        await screen.use("shoprole", owner, role, 300)
+        await screen.bot.db.async_add_coins(GUILD, [friend.id], 400)
+        friend.add_roles.side_effect = discord_error(discord.Forbidden, 403, "Missing Permissions")
+        assert "coins back" in await screen.buy(friend, "5")
+        assert await screen.coins(friend) == 400
+        friend.add_roles.side_effect = None
+        assert "You have **VIP** now" in await screen.buy(friend, "5")
+        assert await screen.coins(friend) == 100
+        # A role that became a staff role is no longer handed out
+        role.permissions = discord.Permissions(administrator=True)
+        await screen.bot.db.async_add_coins(GUILD, [friend.id], 400)
+        assert "isn't for sale" in await screen.buy(friend, "5")
+        await screen.use("shoprole", owner, role, 0)
+        assert await screen.bot.db.async_get_shop_roles(GUILD) == {}
+    with_pet(tmp_path, play)
+
+def test_the_shop_sells_a_limited_number_of_roles(db):
+    async def run():
+        added = [await db.async_set_shop_role(GUILD, role_id, 5, 10) for role_id in range(1, 12)]
+        return added, await db.async_set_shop_role(GUILD, 1, 9, 10), await db.async_get_shop_roles(GUILD)
+    added, changed, roles = asyncio.run(run())
+    assert added == [True] * 10 + [False] and changed and roles[1] == 9
+
+def test_paying_moves_coins_and_never_more_than_someone_has(tmp_path):
+    async def play(screen, owner, friend):
+        await screen.bot.db.async_add_coins(GUILD, [friend.id], 100)
+        await asyncio.gather(*(screen.use("pay", friend, owner, 60) for _ in range(3)))
+        assert (await screen.coins(friend), await screen.coins(owner)) == (40, 60)
+        await screen.use("pay", friend, friend, 10)
+        assert await screen.coins(friend) == 40
+        shown = (await screen.use("wallet", friend)).followup.send.call_args.kwargs["embed"]
+        assert "**40**" in shown.description and shown.fields[0].value.startswith("🥇 <@10>")
+    with_pet(tmp_path, play)
+
+def test_the_pet_and_its_buttons_survive_a_restart(tmp_path):
+    async def run():
+        async with running_bot(tmp_path) as bot:
+            await bot.hatch_pet(GUILD, make_pet())
+        async with running_bot(tmp_path) as bot:
+            assert bot.pet_guilds == {GUILD}
+            assert any(pattern.fullmatch("serverpet:feed") for pattern in bot._connection._view_store._dynamic_items)
+    asyncio.run(run())

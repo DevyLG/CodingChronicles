@@ -12,12 +12,13 @@ HELP_CATEGORIES = {
     "🎫 Tickets": ("ticket",),
     "🔊 Temporary Voice": ("tempvoice",),
     "🎉 Community": ("PollsCog", "GiveawaysCog", "RemindersCog", "TournamentCog"),
+    "🐾 Server Pet & Coins": ("PetCog", "EconomyCog"),
     "🎯 Games & Tools": ("SquadsCog", "SiegeRouletteCog", "UtilityCog", "GeneralCog"),
 }
 
 # What the bot needs in a server, and what stops working without it
 NEEDED_PERMISSIONS = {
-    "manage_roles": "auto-roles, role menus, tickets and lockdowns",
+    "manage_roles": "auto-roles, role menus, roles in the coin shop, tickets and lockdowns",
     "manage_channels": "tickets, temporary voice and lockdowns",
     "moderate_members": "mutes and spam protection",
     "manage_guild": "pausing invites during raids",

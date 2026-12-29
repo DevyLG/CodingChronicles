@@ -51,6 +51,7 @@ class CheckpointCog(commands.Cog):
             if await self.ask(feature, method, message):
                 return
         await self.ask("ModerationCog", "add_vote_reactions", message)
+        await self.ask("EconomyCog", "earn_from_chat", message)
 
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
