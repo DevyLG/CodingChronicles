@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from cogs import pet as pets
 from cogs import pet_boss as rules
-from cogs.live import ActionError
+from cogs.live import ActionError, is_private
 from cogs.logs import log_mod_action
 from cogs.pet_art import boss_picture
 from cogs.utils import check_is_allowed, explain_error, respond, shown_name, try_send
@@ -17,8 +17,8 @@ log = logging.getLogger("bot.boss")
 NO_PINGS = discord.AllowedMentions.none()
 MEDALS = ("🥇", "🥈", "🥉")
 
-def build_card(bot, boss: dict, guilds: dict[int, str]) -> discord.ui.LayoutView:
-    """boss: see async_get_boss in db_manager.py. guilds: {pet guild: name}"""
+def build_card(bot, boss: dict, guilds: dict[int, str], private: bool = False) -> discord.ui.LayoutView:
+    """boss: see async_get_boss in db_manager.py. guilds: {pet guild: name}. A private card can be shown to everyone"""
     from cogs.polls import draw_bar  # See build_card() in cogs/pet.py
     ui, hits, name = discord.ui, boss["hits"], rules.boss_name(boss["species"])
     left = max(0, boss["health"] - sum(amount for amount, *_ in hits.values()))
@@ -35,16 +35,19 @@ def build_card(bot, boss: dict, guilds: dict[int, str]) -> discord.ui.LayoutView
         top = sorted(hits.items(), key=lambda item: -item[1][0])[:5]
         card.add_item(ui.TextDisplay("**Hardest hitters**\n" + "\n".join(f"{place}. {shown_name(bot, user_id)} · {amount:,}" for place, (user_id, (amount, *_)) in enumerate(top, 1))))
     view = ui.LayoutView(timeout=None)
+    row = ui.ActionRow()
     if not boss["ended"]:
         card.add_item(ui.TextDisplay(f"-# Everybody who helps gets a 📦 Crate, and {rules.WIN_COINS} 🪙 if you beat it. The best guild gets a 🎁 Golden crate instead, if two or more of its people help."))
-        row = ui.ActionRow()
         row.add_item(BossButton("hit", label="Attack", emoji="⚔️", style=discord.ButtonStyle.danger))
         row.add_item(BossButton("look", label="Refresh", emoji="🔄"))
+    if private:
+        row.add_item(BossButton("show", label="Show everyone", emoji="👀"))
+    if row.children:
         card.add_item(row)
     view.add_item(card)
     return view
 
-class BossButton(discord.ui.DynamicItem[discord.ui.Button], template=r"petboss:(?P<action>hit|look)"):
+class BossButton(discord.ui.DynamicItem[discord.ui.Button], template=r"petboss:(?P<action>hit|look|show)"):
     def __init__(self, action: str, *, label: str = None, emoji=None, style=discord.ButtonStyle.secondary):
         super().__init__(discord.ui.Button(label=label or action.title(), emoji=emoji, style=style, custom_id=f"petboss:{action}"))
         self.action = action
@@ -111,9 +114,9 @@ class BossCog(commands.Cog):
                 view, picture = await self.draw(await self.bot.db.async_get_boss(weekend))
                 await try_send(channel, view=view, file=picture, allowed_mentions=NO_PINGS)
 
-    async def draw(self, boss: dict) -> tuple[discord.ui.LayoutView, discord.File]:
+    async def draw(self, boss: dict, private: bool = False) -> tuple[discord.ui.LayoutView, discord.File]:
         picture = await asyncio.to_thread(boss_picture, boss["species"])
-        return build_card(self.bot, boss, await self.bot.db.async_get_pet_guild_names()), discord.File(io.BytesIO(picture), "boss.gif")
+        return build_card(self.bot, boss, await self.bot.db.async_get_pet_guild_names(), private), discord.File(io.BytesIO(picture), "boss.gif")
 
     # --- Fighting ---
 
@@ -128,7 +131,11 @@ class BossCog(commands.Cog):
         await interaction.response.defer()
         if action == "hit":
             told = await self.attack(user_id, now)
-        view, picture = await self.draw(await self.latest())
+        if action == "show":
+            view, picture = await self.draw(await self.latest())
+            await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
+            return
+        view, picture = await self.draw(await self.latest(), is_private(interaction))
         await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await interaction.followup.send(told, ephemeral=True)
@@ -152,15 +159,15 @@ class BossCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def boss(self, interaction: discord.Interaction):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         boss, (_, start, _) = await self.latest(), rules.weekend(time.time())
         if boss:
-            view, picture = await self.draw(boss)
-            await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
+            view, picture = await self.draw(boss, private=True)
+            await interaction.followup.send(view=view, file=picture, ephemeral=True, allowed_mentions=NO_PINGS)
         if not boss or boss["ended"]:
             # A boss that was beaten early leaves the rest of the weekend free
             start = start if start > time.time() else rules.weekend(boss["ends"] if boss else time.time())[1]
-            await interaction.followup.send(f"🌑 The next boss comes <t:{start}:F>, <t:{start}:R>.")
+            await interaction.followup.send(f"🌑 The next boss comes <t:{start}:F>, <t:{start}:R>.", ephemeral=True)
 
     @app_commands.command(name="bosschannel", description="Tells a channel when a weekend boss comes and how it ended.")
     @app_commands.describe(channel="Where to post it. Leave it empty to stop")

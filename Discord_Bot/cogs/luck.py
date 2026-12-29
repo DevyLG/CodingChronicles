@@ -5,7 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs import pet as pets
-from cogs.live import ActionError
+from cogs.live import ActionError, send_private
 from cogs.pet_rewards import next_day, today
 from cogs.utils import respond
 
@@ -14,7 +14,6 @@ MAX_LOSS = 1000  # A day. Winning makes room again
 # symbol -> how many times the bet three of them pay. Two of the same give the bet back.
 # All of them are as likely, so on average people get 89% of what they bet
 REELS = {"🍒": 10, "🍀": 12, "🔔": 14, "⭐": 16, "💎": 20, "👑": 30}
-NO_PINGS = discord.AllowedMentions.none()
 
 def play(state: dict, wallet: dict, bet: int, now: int, game) -> tuple[int, object]:
     """Runs game(bet), which returns (what is paid back, what to show). Returns (what is paid back, what to show)."""
@@ -51,7 +50,7 @@ class LuckCog(commands.Cog):
 
     async def bet(self, interaction: discord.Interaction, bet: int, game, tell):
         """tell(what is paid back, what to show) gives the first line of the answer."""
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         try:
             paid, shown, coins = await self.bot.db.async_visit_pet(
                 interaction.user.id, lambda state, wallet: (*play(state, wallet, bet, int(time.time()), game), wallet["coins"])
@@ -60,7 +59,7 @@ class LuckCog(commands.Cog):
             await interaction.followup.send(str(e), ephemeral=True)
             return
         result = f"won **{paid - bet:,}** 🪙! 🎉" if paid > bet else f"got the {bet:,} 🪙 back." if paid else f"lost {bet:,} 🪙."
-        await interaction.followup.send(f"{tell(shown)}\n{interaction.user.mention} {result} You have {coins:,} now.", allowed_mentions=NO_PINGS)
+        await send_private(interaction, content=f"{tell(shown)}\n{interaction.user.mention} {result} You have {coins:,} now.")
 
     @app_commands.command(name="coinflip", description="Bet some of the bot's coins on heads or tails. If you're right, you get double.")
     @app_commands.describe(bet="How many coins", side="What it lands on")

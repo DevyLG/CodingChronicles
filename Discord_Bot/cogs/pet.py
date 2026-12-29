@@ -9,7 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 from cogs import pet_adventure, pet_rewards
 from cogs.filter import find_blocked_words
-from cogs.live import ActionError
+from cogs.live import ActionError, is_private, send_private
 from cogs.pet_art import pet_picture
 from cogs.pet_creatures import CREATURES, EGGS
 from cogs.utils import SafeModal, clean_name, explain_error, respond
@@ -126,8 +126,8 @@ def care(pet: dict, wallet: dict, user_id: int, action: str, now: int, mine: boo
 
 # --- The card ---
 
-def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
-    """The pet's message, except for its picture. Call catch_up() first."""
+def build_card(pet: dict, owner_id: int, private: bool = False) -> discord.ui.LayoutView:
+    """The pet's message, except for its picture. A private one can be shown to everyone. Call catch_up() first."""
     # Imported here because polls loads after this file, and only its final copy knows the bar images
     from cogs.polls import draw_bar
     ui, feeling, index = discord.ui, mood(pet), friendship(pet)
@@ -169,15 +169,17 @@ def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
         label = {"look": "Refresh"}.get(action, action.title()) + (f" ({price})" if price else "")
         style = discord.ButtonStyle.primary if action in CARE else discord.ButtonStyle.secondary
         (row if action in CARE else more).add_item(PetButton(action, owner_id, label=label, emoji=emoji, style=style))
+    if private:
+        more.add_item(PetButton("show", owner_id, label="Show everyone", emoji="👀"))
     card.add_item(row)
     card.add_item(more)
     view = ui.LayoutView(timeout=None)
     view.add_item(card)
     return view
 
-async def draw(pet: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
+async def draw(pet: dict, owner_id: int, private: bool = False) -> tuple[discord.ui.LayoutView, discord.File]:
     picture = await asyncio.to_thread(pet_picture, pet["species"], pet["pets"][pet["species"]][2], pet_adventure.stage(pet, pet["species"]), mood(pet), pet["hat"], pet["scene"])
-    return build_card(pet, owner_id), discord.File(io.BytesIO(picture), "pet.gif")
+    return build_card(pet, owner_id, private), discord.File(io.BytesIO(picture), "pet.gif")
 
 class PetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverpet:(?P<action>[a-z]+)(?::(?P<owner>\d+))?"):
     """Knows whose pet it is for, so it keeps working after a restart. Cards from when a server shared one pet have no owner."""
@@ -237,6 +239,9 @@ class PetCog(commands.Cog):
             await (self.bot.get_cog("EconomyCog").open_shop if action == "shop" else self.bot.get_cog("AdventureCog").open_adventure)(interaction)
             return
         await interaction.response.defer()
+        if action == "show":
+            await self.post(interaction, owner_id, private=False)
+            return
         told = grew = None
         async with self.lock(owner_id):
             now, user_id = int(time.time()), interaction.user.id
@@ -248,7 +253,7 @@ class PetCog(commands.Cog):
             else:
                 pet = await self.bot.db.async_get_pet(owner_id)
                 catch_up(pet, now)
-            view, picture = await draw(pet, owner_id)
+            view, picture = await draw(pet, owner_id, is_private(interaction))
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await interaction.followup.send(told, ephemeral=True)
@@ -256,13 +261,13 @@ class PetCog(commands.Cog):
             await self.announce_friendship(interaction, pet, grew)
 
     async def announce_friendship(self, interaction: discord.Interaction, pet: dict, grew: str):
-        await interaction.followup.send(f"💞 {interaction.user.mention} took such good care of **{pet['name']}** that its friendship grew: **{grew}**!", allowed_mentions=NO_PINGS)
+        await send_private(interaction, content=f"💞 {interaction.user.mention} took such good care of **{pet['name']}** that its friendship grew: **{grew}**!")
 
-    async def post(self, interaction: discord.Interaction, owner_id: int):
+    async def post(self, interaction: discord.Interaction, owner_id: int, private: bool = True):
         pet = await self.bot.db.async_get_pet(owner_id)
         catch_up(pet, int(time.time()))
-        view, picture = await draw(pet, owner_id)
-        await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
+        view, picture = await draw(pet, owner_id, private)
+        await interaction.followup.send(view=view, file=picture, ephemeral=private, allowed_mentions=NO_PINGS)
 
     def allowed_name(self, interaction: discord.Interaction, text: str) -> str:
         name = tidy_name(text)
@@ -276,7 +281,7 @@ class PetCog(commands.Cog):
         except ActionError as e:
             await interaction.response.send_message(str(e), ephemeral=True)
             return
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         if not await self.bot.hatch_pet(interaction.user.id, new_pet(name, int(time.time()))):
             await interaction.followup.send("❌ You already have a pet. Use `/pet` to see it.", ephemeral=True)
             return
@@ -305,7 +310,7 @@ class PetCog(commands.Cog):
             except ActionError as e:
                 await interaction.response.send_message(str(e), ephemeral=True)
                 return
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         if rename:
             await self.bot.db.async_visit_pet(owner_id, lambda pet, wallet: pet.update(name=name))
         await self.post(interaction, owner_id)

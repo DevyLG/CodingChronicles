@@ -1934,7 +1934,7 @@ class PetScreen:
     def __init__(self, bot, guild):
         self.bot, self.guild = bot, guild
         bot.get_guild = {GUILD: guild}.get
-        self.card = self.picture = self.shop = None
+        self.card = self.picture = self.shop = self.told = self.news = None
         self.public = []
 
     def show(self, *args, view=None, file=None, attachments=None, ephemeral=False, embed=None, **kwargs):
@@ -1943,10 +1943,13 @@ class PetScreen:
             self.card = view
             if file or attachments:
                 self.picture = file or attachments[0]
+        elif view is not None and [type(item).__name__ for item in view.children] == ["ShowButton"]:
+            assert ephemeral
+            self.told, self.news = view, kwargs.get("content")
         elif view is not None:
             self.shop = Obj(view=view, embed=embed)
-        elif args and not ephemeral:
-            self.public.append(args[0])
+        elif (args or kwargs.get("content")) and not ephemeral:
+            self.public.append(args[0] if args else kwargs["content"])
 
     def person(self, member):
         interaction = make_interaction(self.bot, member.id)
@@ -2184,7 +2187,7 @@ def test_raising_a_pet_from_its_card(tmp_path):
         poor = await screen.press("feed", friend)
         assert "costs 15" in poor.followup.send.call_args.args[0]
         await screen.use("daily", friend)
-        assert "**100**" in screen.public[-1]
+        assert "**100**" in screen.news
         before = screen.picture
         # Many people press at the same time
         await asyncio.gather(*(screen.press("feed", friend) for _ in range(6)))
@@ -2197,7 +2200,7 @@ def test_raising_a_pet_from_its_card(tmp_path):
             p["xp"] = 145
         await screen.bot.db.async_visit_pet(friend.id, almost_friends)
         await screen.press("wash", friend)
-        assert "friendship grew: **Friend**" in screen.public[-1]
+        assert "friendship grew: **Friend**" in screen.news
     with_pet(tmp_path, play)
 
 def test_only_the_owner_and_the_developer_can_rename_a_pet(tmp_path):
@@ -2582,7 +2585,7 @@ def test_a_strong_team_opens_worlds_and_ranks_up_once(tmp_path):
         await asyncio.gather(*(view.children[0].callback(screen.person(friend)) for _ in range(2)))
         saved = await screen.state()
         assert saved["rank"] == 1 and len(saved["pets"]) == 21 and await screen.coins(friend) == 200
-        assert "reached Sequence 9" in screen.public[-1]
+        assert "reached Sequence 9" in screen.news
         assert "wearing the" in await screen.buy(friend, "tophat")  # The reward costs nothing
         assert "Earned at" in (await screen.offer(friend, "throne")).label
         assert "older version" not in str(screen.public)
@@ -2596,7 +2599,7 @@ def test_legendary_pets_and_full_sets_are_announced(tmp_path, monkeypatch):
         await screen.set(pets=owns("alley_cat", *missing, *ten[:-1]), eggs={"1": 1}, dry={"1": 9})
         await screen.use("adventure", friend)
         await screen.press("eggs", friend)
-        assert "legendary pet" in screen.public[-1] and "Straw Hat Monkey" in screen.public[-1] and "every pet of **The Endless Arc**" in screen.public[-1]
+        assert "legendary pet" in screen.news and "Straw Hat Monkey" in screen.news and "every pet of **The Endless Arc**" in screen.news
         assert await screen.coins(friend) == pet_adventure.FIND_COINS + pet_adventure.SET_COINS
     with_pet(tmp_path, play)
 
@@ -2610,7 +2613,7 @@ def test_the_fullest_adventure_fits_on_its_screens(monkeypatch):
         entry[1] = 5
     pet.catch_up(full, NOW)
     full |= {"crates": {"crate": 999, "golden": 99}, "boosters": dict.fromkeys(pet_rewards.BOOSTERS, 9), "boosts": dict.fromkeys(pet_adventure.BOOSTS, NOW + 9)}
-    view = adventure.build_card(full, 10 ** 18)
+    view = adventure.build_card(full, 10 ** 18, private=True)
     assert view.content_length() <= 4000 and view.total_children_count <= 40
     assert any(getattr(b, "action", None) == "advance" for b in view.walk_children())
 
@@ -3020,7 +3023,7 @@ def test_the_leaderboard_ranks_people_and_guilds(tmp_path):
         assert len(screen.shop.embed.description.splitlines()) == 2 and "in Test Server" in screen.shop.embed.title
         assert screen.bot.get_cog("LeaderboardCog") and "300" in await screen.choose(friend, "menu", "pick", "coins")
         assert "· 1 pet" in await screen.choose(friend, "menu", "pick", "pets")
-        assert "Night Owls" in await screen.choose(friend, "menu", "pick", "guilds") and len(screen.shop.view.children) == 1
+        assert "Night Owls" in await screen.choose(friend, "menu", "pick", "guilds") and len(screen.shop.view.children) == 2
         for number in range(100, 115):
             await screen.hatch(Obj(id=number), rank=5)
         await screen.use("leaderboard", friend, "rank")
@@ -3055,10 +3058,10 @@ def test_betting_from_discord(tmp_path):
         await screen.bot.db.async_add_coins([friend.id], 100)
         await screen.use("coinflip", friend, 100, "heads")
         coins = await screen.coins(friend)
-        assert coins in (0, 200) and f"You have {coins} now" in screen.public[-1]
+        assert coins in (0, 200) and f"You have {coins} now" in screen.news
         await screen.bot.db.async_add_coins([friend.id], 100)
         await screen.use("slots", friend, 50)
-        assert "🎰" in screen.public[-1]
+        assert "🎰" in screen.news
     with_pet(tmp_path, play)
 
 def test_boss_pictures_are_gifs():
@@ -3293,12 +3296,12 @@ def test_playing_the_games_on_discord(tmp_path):
         assert "floor 1" in screen.shop.embed.title and "looks" in str(screen.shop.embed.to_dict())
         await screen.click(friend, "Take the mystery")
         await screen.click(friend, "Fight")
-        assert "You get **" in await screen.click(friend, "Leave") and "1 left" in screen.shop.view.children[0].label
+        assert "You get **" in await screen.click(friend, "Leave") and "1 left" in str([b.label for b in screen.shop.view.children])
 
         await screen.use("puzzle", friend)
         right = pet_play.puzzle(pet_rewards.today(int(time.time())))[2]
         await screen.shop.view.children[right].callback(screen.person(friend))
-        assert "solved today's" in screen.public[-1]
+        assert "solved today's" in screen.news
         with pytest.raises(pet.ActionError, match="already answered"):
             await screen.use("puzzle", friend)
     with_pet(tmp_path, play)
@@ -3363,4 +3366,46 @@ def test_guild_quests_on_discord_raise_the_level(tmp_path):
         interaction = screen.person(owner)
         await cog.leave.callback(cog, interaction)
         assert (await db.async_get_pet(owner.id))["guild"] == 0
+    with_pet(tmp_path, play)
+
+def test_the_pet_game_stays_private_until_someone_shows_it(tmp_path, monkeypatch):
+    def everyone(interaction):
+        """What was sent to the whole chat."""
+        return [call.kwargs for call in interaction.followup.send.call_args_list if not call.kwargs.get("ephemeral")]
+
+    async def play(screen, owner, friend):
+        db = screen.bot.db
+        await db.async_add_coins([friend.id], 5000)
+        await db.async_start_boss("2026-W53", "the_fool", 10 ** 6, int(time.time()) + 9999)
+        answers = {}
+        for name, *options in [("pet",), ("adventure",), ("boss",), ("collection",), ("profile",), ("leaderboard",), ("daily",), ("coinflip", 5), ("slots", 5), ("fish",), ("dungeon",)]:
+            answers[name] = await screen.use(name, friend, *options)
+        guild = screen.bot.get_cog("guild")
+        for name, *options in [("create", "Night Owls"), ("show",), ("quests",)]:
+            answers["guild " + name] = screen.person(friend)
+            await getattr(guild, name).callback(guild, answers["guild " + name], *options)
+        for name, answer in answers.items():
+            assert answer.response.defer.call_args.kwargs.get("ephemeral") and not everyone(answer), name
+            sent = answer.followup.send.call_args.kwargs
+            buttons = [item for item in (sent["view"].walk_children() if isinstance(sent["view"], discord.ui.LayoutView) else sent["view"].children) if getattr(item, "label", None) == "Show everyone" or getattr(item, "action", None) == "show"]
+            click = screen.person(friend)
+            await buttons[0].callback(click)
+            shown = everyone(click)
+            assert len(shown) == 1 and shown[0]["allowed_mentions"].to_dict() == {"parse": []}, name
+            assert "Show everyone" not in json.dumps(shown[0]["view"].to_components() if "view" in shown[0] else []), name
+            if "file" in sent:
+                assert shown[0]["file"].fp.read(4) in (b"GIF8", b"\x89PNG"), name  # Not a file that was already sent
+            if not isinstance(sent["view"], discord.ui.LayoutView):
+                again = screen.person(friend)
+                await buttons[0].callback(again)
+                assert not everyone(again), name
+        # A card that everyone can see stays without the button when it's redrawn
+        for command_name in ("pet", "adventure", "boss"):
+            for ephemeral in (True, False):
+                await screen.use(command_name, friend)
+                button = next(b for b in screen.card.walk_children() if getattr(b, "action", None) == "look")
+                click = screen.person(friend)
+                click.message.flags.ephemeral = ephemeral
+                await button.callback(click)
+                assert ("Show everyone" in screen.text()) == ephemeral
     with_pet(tmp_path, play)

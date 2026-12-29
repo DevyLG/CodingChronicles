@@ -4,6 +4,7 @@ A feature describes its message in a LiveMessage: who may do what, what an actio
 This takes care of the rest: one click at a time, saving, redrawing, working after a restart and forgetting old ones.
 """
 import asyncio
+import io
 import json
 import logging
 import time
@@ -23,6 +24,45 @@ class ActionView(SafeView):
             await respond(interaction, str(error))
         else:
             await super().on_error(interaction, error, item)
+
+# --- Private answers that people can show to everyone ---
+
+def is_private(interaction: discord.Interaction) -> bool:
+    """Whether only the person who clicked can see the message with the button."""
+    return interaction.message is not None and interaction.message.flags.ephemeral
+
+class ShowButton(discord.ui.Button):
+    """Posts a private answer in the chat. It works once, so nobody posts the same thing twice by accident.
+
+    make(interaction) returns the message for everyone, as arguments for sending it.
+    """
+    def __init__(self, make, row: int = None):
+        super().__init__(label="Show everyone", emoji="👀", row=row)
+        self.make = make
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        await interaction.response.defer()
+        if view is None:  # A second click, after the button was removed
+            return
+        view.remove_item(self)
+        await interaction.followup.send(**await self.make(interaction), allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(view=view)
+
+async def send_private(interaction: discord.Interaction, **message):
+    """Answers privately, with a button to show the same to everyone. Call after deferring."""
+    # A file can only be sent once, so the one for everyone is made from the same bytes
+    file = message.pop("file", None)
+    data = file and file.fp.read()
+
+    def files() -> dict:
+        return {"file": discord.File(io.BytesIO(data), file.filename)} if file else {}
+
+    async def again(interaction: discord.Interaction) -> dict:
+        return message | files()
+    view = ActionView(timeout=900)
+    view.add_item(ShowButton(again))
+    await interaction.followup.send(**message, **files(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 class LiveMessage:
     table = ""             # Its table, listed in LIVE_TABLES in db_manager.py

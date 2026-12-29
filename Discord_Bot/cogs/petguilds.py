@@ -6,7 +6,7 @@ from discord.ext import commands
 from cogs import pet as pets
 from cogs import pet_adventure, pet_play
 from cogs.filter import find_blocked_words
-from cogs.live import ActionError
+from cogs.live import ActionError, send_private
 from cogs.pet_boss import GUILD_SIZE
 from cogs.pet_rewards import coins_for, next_week
 from cogs.utils import explain_error, respond, shown_name
@@ -70,7 +70,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
     @app_commands.command(name="show", description="Shows your guild, or another one.")
     @app_commands.describe(name="The name of another guild")
     async def show(self, interaction: discord.Interaction, name: str = None):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         guild = await self.bot.db.async_get_pet_guild(name=name) if name else await self.mine(interaction)
         if not guild:
             raise ActionError("❌ There's no guild with that name.")
@@ -86,20 +86,20 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
         higher = f" · {guild['xp']:,} of {pet_play.GUILD_LEVELS[level]:,} XP" if level < len(pet_play.GUILD_LEVELS) else ""
         embed.description = f"⭐ **Level {level}**{higher} · everybody is {pet_adventure.GUILD_SPEED * (level - 1):.0%} faster\n\n" + embed.description
         embed.set_footer(text=f"{len(lines)} of {GUILD_SIZE} people · {total:,} strength together" + (" · Two or more of you have to fight the boss to win" if len(lines) < 2 else ""))
-        await interaction.followup.send(embed=embed, allowed_mentions=NO_PINGS)
+        await send_private(interaction, embed=embed)
 
     @app_commands.command(name="create", description=f"Starts a guild for {GUILD_PRICE} coins.")
     @app_commands.describe(name="What it's called. Everybody can see it, in every server")
     async def create(self, interaction: discord.Interaction, name: app_commands.Range[str, 2, pets.NAME_LENGTH]):
         name = self.allowed_name(interaction, name)
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         problem = await self.bot.db.async_create_pet_guild(name, interaction.user.id, GUILD_PRICE, int(time.time()))
         if problem:
             raise ActionError({
                 "member": "❌ You're already in a guild. Leave it first with `/guild leave`.", "taken": "❌ There's already a guild with that name.",
                 "poor": f"❌ That costs {GUILD_PRICE} 🪙, and you don't have enough."
             }[problem])
-        await interaction.followup.send(f"🤝 {interaction.user.mention} started the guild {shown(name)}! Invite up to {GUILD_SIZE - 1} friends with `/guild invite`.", allowed_mentions=NO_PINGS)
+        await send_private(interaction, content=f"🤝 {interaction.user.mention} started the guild {shown(name)}! Invite up to {GUILD_SIZE - 1} friends with `/guild invite`.")
 
     @app_commands.command(name="invite", description="Invites a friend to the guild you lead.")
     @app_commands.describe(member="Who to invite")
@@ -130,7 +130,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
 
     @app_commands.command(name="quests", description="This week's quests for your whole guild, and your rewards for them.")
     async def quests(self, interaction: discord.Interaction):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         guild, db, now = await self.mine(interaction), self.bot.db, int(time.time())
         week = pet_play.this_week(now)
         states = [state for user_id in guild["members"] if (state := await db.async_get_pet(user_id))]
@@ -157,7 +157,7 @@ class PetGuildsCog(commands.GroupCog, name="guild", description="Small teams of 
             embed.add_field(name="🎉 You got", value=f"{paid} 📦 and {coins_for(state, pet_play.GUILD_COINS) * paid:,} 🪙", inline=False)
         if level > before:
             embed.add_field(name="⭐ Guild level up!", value=f"{shown(guild['name'])} is level {level} now. Everybody is {pet_adventure.GUILD_SPEED * (level - 1):.0%} faster.", inline=False)
-        await interaction.followup.send(embed=embed, allowed_mentions=NO_PINGS)
+        await send_private(interaction, embed=embed)
 
     async def accept(self, interaction: discord.Interaction, guild: int, user_id: int):
         if interaction.user.id != user_id:

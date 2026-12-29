@@ -5,7 +5,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from cogs import pet as pets
 from cogs import pet_adventure, pet_rewards
-from cogs.live import ActionError
+from cogs.live import ActionError, send_private
 from cogs.logs import log_mod_action
 from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, shown_name, truncate
 
@@ -16,7 +16,6 @@ VOICE_COINS, VOICE_MINUTES = 8, 5      # For every few minutes in voice with som
 DAILY_COINS, STREAK_COINS, STREAK_MAX = 100, 10, 7
 DAILY_WAIT, STREAK_ENDS = 20 * 3600, 48 * 3600  # 20 hours, so the time of day can shift a little
 MAX_ROLES = 25  # What fits in one of Discord's menus
-NO_PINGS = discord.AllowedMentions.none()
 
 # --- The shop ---
 # Everybody buys hats and scenes for their own pet, and their names match cogs/pet_art.py.
@@ -242,7 +241,7 @@ class EconomyCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def daily(self, interaction: discord.Interaction):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
 
         def work(pet, wallet):
             return claim_daily(pet, wallet, int(time.time())), wallet
@@ -252,7 +251,7 @@ class EconomyCog(commands.Cog):
             await interaction.followup.send(str(e), ephemeral=True)
             return
         streak = f" That's {wallet['streak']} days in a row! 🔥" if wallet["streak"] > 1 else ""
-        await interaction.followup.send(f"🪙 {interaction.user.mention} got **{coins}** coins and has {wallet['coins']:,} now.{streak}", allowed_mentions=NO_PINGS)
+        await send_private(interaction, content=f"🪙 {interaction.user.mention} got **{coins}** coins and has {wallet['coins']:,} now.{streak}")
 
     @app_commands.command(name="wallet", description="Shows your coins and who has the most.")
     @app_commands.allowed_installs(guilds=True, users=True)

@@ -10,7 +10,7 @@ from cogs import pet as pets
 from cogs import pet_adventure as rules
 from cogs import pet_rewards as rewards
 from cogs.crates import CratesView, ExploreView, quests_embed
-from cogs.live import ActionError
+from cogs.live import ActionError, is_private, send_private
 from cogs.pet_art import pet_picture, portrait, team_picture
 from cogs.pet_creatures import CREATURES, SETS, WORLDS as GROUPS
 from cogs.utils import SafeView, explain_error, respond
@@ -64,8 +64,8 @@ def boosts_text(state: dict) -> str:
 
 # --- The card ---
 
-def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
-    """The adventure's message, except for its picture. Call catch_up() first."""
+def build_card(state: dict, owner_id: int, private: bool = False) -> discord.ui.LayoutView:
+    """The adventure's message, except for its picture. A private one can be shown to everyone. Call catch_up() first."""
     from cogs.polls import draw_bar  # See build_card() in cogs/pet.py
     ui, trip, feeling = discord.ui, state["trip"], rules.feeling(state)
     world, room, strength = rules.WORLDS[trip["world"] - 1], rules.capacity(state), rules.strength(state)
@@ -119,6 +119,8 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
     active.add_item(AdventureButton("boost", owner_id, emoji="📣", style=discord.ButtonStyle.success if state["at"] - state["rallied"] >= rewards.RALLY_WAIT else discord.ButtonStyle.secondary))
     active.add_item(AdventureButton("quests", owner_id, label=f"Quests ({done} of {len(state['quests']['daily'])})", emoji="📜"))
     active.add_item(AdventureButton("crates", owner_id, label=f"Crates ({crates})" if crates else "Crates", emoji="📦", style=discord.ButtonStyle.success if crates else discord.ButtonStyle.secondary))
+    if private:
+        active.add_item(AdventureButton("show", owner_id, label="Show everyone", emoji="👀"))
     more.add_item(AdventureButton("sell", owner_id, emoji="💰"))
     if state["bag_level"] < rules.MAX_BAG:
         more.add_item(AdventureButton("bag", owner_id, label=f"Bigger backpack ({rules.bag_cost(state):,} 🪙)", emoji="⬆️"))
@@ -133,10 +135,10 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
     view.add_item(card)
     return view
 
-async def draw(state: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
+async def draw(state: dict, owner_id: int, private: bool = False) -> tuple[discord.ui.LayoutView, discord.File]:
     team = tuple((key, state["pets"][key][2], rules.stage(state, key)) for key in rules.whole_team(state))
     picture = await asyncio.to_thread(team_picture, state["trip"]["world"], team, rules.feeling(state), state["hat"])
-    return build_card(state, owner_id), discord.File(io.BytesIO(picture), "team.gif")
+    return build_card(state, owner_id, private), discord.File(io.BytesIO(picture), "team.gif")
 
 async def press(interaction: discord.Interaction, owner_id: int, action: str, arg: str = ""):
     try:
@@ -449,10 +451,13 @@ class AdventureCog(commands.Cog):
             await interaction.edit_original_response(**(await PetsView(self, state).message() if action == "pets" else (SellView if action == "sell" else CratesView)(self, state).message()))
             return
         await interaction.response.defer()
+        if action == "show":
+            await self.post(interaction, private=False)
+            return
         lock = self._locks.setdefault(owner_id, asyncio.Lock())
         async with lock:  # So the card is redrawn in the order people clicked
             told = await {"unload": self.unload, "world": self.go_to, "bag": self.bigger_bag, "eggs": self.hatch, "explore": self.explore, "boost": self.boost, "porter": self.hire_porter}[action](interaction, arg) if action != "look" else None
-            view, picture = await draw(await self.current(owner_id), owner_id)
+            view, picture = await draw(await self.current(owner_id), owner_id, is_private(interaction))
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await (interaction.followup.send(**told, ephemeral=True) if isinstance(told, dict) else interaction.followup.send(told, ephemeral=True))
@@ -522,7 +527,7 @@ class AdventureCog(commands.Cog):
         proud += [f"💫 {interaction.user.mention} hatched a **shiny** {icon(key)} **{CREATURES[key].name}**!" for key, _, shiny, _ in came if shiny]
         proud += [f"📖 {interaction.user.mention} found every pet of **{GROUPS[group][1]}** in {rules.WORLDS[world - 1].name}!" for group, world in sets]
         if proud:
-            await interaction.followup.send("\n".join(proud), allowed_mentions=NO_PINGS)
+            await send_private(interaction, content="\n".join(proud))
         return "\n".join(lines) + (f"\n🪙 You got {coins:,} coins for the new ones." if coins else "") + news
 
     async def ask_to_advance(self, interaction: discord.Interaction):
@@ -549,14 +554,17 @@ class AdventureCog(commands.Cog):
             return rank, state["name"]
         (rank, name), news = await self.change(interaction, work)
         prize = f"\n🎁 There's something new in `/shop` for {name}." if rank in rules.REWARDS else ""
-        await interaction.followup.send(f"⭐ **{interaction.user.mention} and {name} reached {rules.RANKS[rank]}!** They start over, faster than before, with a 🎁 Golden crate.{prize}", allowed_mentions=NO_PINGS)
+        await send_private(interaction, content=f"⭐ **{interaction.user.mention} and {name} reached {rules.RANKS[rank]}!** They start over, faster than before, with a 🎁 Golden crate.{prize}")
         return f"✅ Done. Use `/adventure` to set off again.{news}"
 
     async def open_adventure(self, interaction: discord.Interaction):
-        """Posts the card as a new message."""
-        await interaction.response.defer(thinking=True)
-        view, picture = await draw(await self.current(interaction.user.id), interaction.user.id)
-        await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
+        """Sends the card as a new message that only they can see."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.post(interaction)
+
+    async def post(self, interaction: discord.Interaction, private: bool = True):
+        view, picture = await draw(await self.current(interaction.user.id), interaction.user.id, private)
+        await interaction.followup.send(view=view, file=picture, ephemeral=private, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="adventure", description="Your team of pets collects materials and eggs in 10 worlds, even while you're away.")
     @app_commands.allowed_installs(guilds=True, users=True)

@@ -2,6 +2,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs import pet_adventure as rules
+from cogs.live import ShowButton
 from cogs.utils import SafeView, shown_name
 
 NO_PINGS = discord.AllowedMentions.none()
@@ -20,9 +21,9 @@ def score_of(board: str, state: dict, coins: int) -> tuple[tuple, str]:
     return (coins,), f"{coins:,} 🪙"
 
 class LeaderboardView(SafeView):
-    def __init__(self, cog: "LeaderboardCog", board: str, here: bool, can_be_here: bool):
+    def __init__(self, cog: "LeaderboardCog", board: str, here: bool, can_be_here: bool, private: bool = True):
         super().__init__(timeout=900)
-        self.cog, self.board, self.here, self.can_be_here = cog, board, here, can_be_here
+        self.cog, self.board, self.here, self.can_be_here, self.private = cog, board, here, can_be_here, private
         self.menu = discord.ui.Select(options=[discord.SelectOption(label=title, value=key, emoji=emoji, default=key == board) for key, (emoji, title) in BOARDS.items()])
         self.menu.callback = self.pick
         self.add_item(self.menu)
@@ -30,6 +31,11 @@ class LeaderboardView(SafeView):
             button = discord.ui.Button(label="Show every server" if here else "Show only this server", emoji="🌍" if here else "🏠")
             button.callback = self.switch
             self.add_item(button)
+        if private:
+            self.add_item(ShowButton(self.for_everyone))
+
+    async def for_everyone(self, interaction: discord.Interaction) -> dict:
+        return {"embed": await self.cog.embed(interaction, self.board, self.here), "view": LeaderboardView(self.cog, self.board, self.here, self.can_be_here, private=False)}
 
     async def pick(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -40,7 +46,7 @@ class LeaderboardView(SafeView):
         await self.show(interaction, self.board, not self.here)
 
     async def show(self, interaction: discord.Interaction, board: str, here: bool):
-        await interaction.edit_original_response(embed=await self.cog.embed(interaction, board, here), view=LeaderboardView(self.cog, board, here, self.can_be_here), allowed_mentions=NO_PINGS)
+        await interaction.edit_original_response(embed=await self.cog.embed(interaction, board, here), view=LeaderboardView(self.cog, board, here, self.can_be_here, self.private), allowed_mentions=NO_PINGS)
 
 class LeaderboardCog(commands.Cog):
     def __init__(self, bot):
@@ -77,8 +83,8 @@ class LeaderboardCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def leaderboard(self, interaction: discord.Interaction, board: str = "rank"):
-        await interaction.response.defer()
-        await interaction.followup.send(embed=await self.embed(interaction, board, False), view=LeaderboardView(self, board, False, self.server(interaction) is not None), allowed_mentions=NO_PINGS)
+        await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(embed=await self.embed(interaction, board, False), view=LeaderboardView(self, board, False, self.server(interaction) is not None), ephemeral=True, allowed_mentions=NO_PINGS)
 
 async def setup(bot):
     await bot.add_cog(LeaderboardCog(bot))

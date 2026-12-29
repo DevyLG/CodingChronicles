@@ -8,20 +8,24 @@ from cogs import pet_adventure as rules
 from cogs import pet_play as play
 from cogs import pet_rewards as rewards
 from cogs.adventure import icon
-from cogs.live import ActionError, ActionView
+from cogs.live import ActionError, ActionView, ShowButton, send_private
 from cogs.pet_creatures import CREATURES
 from cogs.utils import respond
 
-NO_PINGS = discord.AllowedMentions.none()
 
 class GameView(ActionView):
     """A private screen. Every button changes the pets of whoever clicked and then shows the screen again."""
     def __init__(self, cog: "PetGamesCog", state: dict):
         super().__init__(timeout=900)
         self.cog, self.state = cog, state
+        self.add_item(ShowButton(self.for_everyone, row=1))
+
+    async def for_everyone(self, interaction: discord.Interaction) -> dict:
+        """Without the buttons, because they change the pets of whoever clicks."""
+        return {"content": f"-# From {interaction.user.mention}", "embed": self.message()["embed"]}
 
     def button(self, label: str, emoji: str, style: discord.ButtonStyle, work, disabled: bool = False, row: int = 0):
-        """work(state, wallet) returns what happened, or (what happened, what everybody may see)."""
+        """work(state, wallet) returns what happened, or (what happened, something worth showing everyone)."""
         async def click(interaction: discord.Interaction):
             await interaction.response.defer()
             try:
@@ -32,7 +36,7 @@ class GameView(ActionView):
             note, proud = note if isinstance(note, tuple) else (note, "")
             await interaction.edit_original_response(**type(self)(self.cog, state).message(note + news))
             if proud:
-                await interaction.followup.send(f"{interaction.user.mention} {proud}", allowed_mentions=NO_PINGS)
+                await send_private(interaction, content=f"{interaction.user.mention} {proud}")
         item = discord.ui.Button(label=label, emoji=emoji, style=style, disabled=disabled, row=row)
         item.callback = click
         self.add_item(item)
@@ -153,7 +157,7 @@ class PuzzleView(ActionView):
         text = f"✅ Right, it's **{answer}**! +{coins} 🪙{news}" if right else f"❌ Not this time. The answer was **{answer}**.{news}"
         await interaction.edit_original_response(content=f"{text}\nThe next puzzle comes <t:{rewards.next_day(int(time.time()))}:R>.", embed=None, view=None)
         if right:
-            await interaction.followup.send(f"🧩 {interaction.user.mention} solved today's `/puzzle`!" + (f" That's {streak} days in a row. 🔥" if streak > 1 else ""), allowed_mentions=NO_PINGS)
+            await send_private(interaction, content=f"🧩 {interaction.user.mention} solved today's `/puzzle`!" + (f" That's {streak} days in a row. 🔥" if streak > 1 else ""))
 
 class PetGamesCog(commands.Cog):
     def __init__(self, bot):

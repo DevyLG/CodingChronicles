@@ -8,7 +8,7 @@ from cogs import pet as pets
 from cogs import pet_adventure as rules
 from cogs import pet_play as play
 from cogs.adventure import icon, level_text, stars
-from cogs.live import ActionError, ActionView
+from cogs.live import ActionError, ActionView, ShowButton, send_private
 from cogs.pet_art import book_page, pet_picture
 from cogs.pet_creatures import CREATURES, SETS, WORLDS as GROUPS
 
@@ -22,7 +22,7 @@ GUIDE = (
     ("⬆️ Getting stronger", "Press **Pets** in `/adventure` to pick your team and level it up. Pets grow up on the way to level 100, and look better every time.\n\nEach pet needs the materials of its **home world**. A stronger team opens the next world."),
     ("🧬 Stars and shinies", "When a pet hatches again, you get an **extra one**. Fuse it for a star, up to 5, or trade it with a friend using `/trade`.\n\nOne in 100 eggs is **shiny** 💫. See who you're missing in `/collection`."),
     ("⭐ Starting over", "When your team is strong enough and you found enough pets, you can **rank up**. You start over, but you keep your pets and everything is faster from then on.\n\nThe highest rank is Sequence 0."),
-    ("🎉 With friends", "Start a team with `/guild create` and do the `/guild quests`. Fight the weekend `/boss`, a friend with `/battle`, or go on a `/coop` trip.\n\nMore to do: `/fish`, `/puzzle` and `/dungeon`. Show it all off with `/profile`."),
+    ("🎉 With friends", "Start a team with `/guild create` and do the `/guild quests`. Fight the weekend `/boss`, a friend with `/battle`, or go on a `/coop` trip.\n\nMore to do: `/fish`, `/puzzle` and `/dungeon`. Only you can see your own screens. Press **Show everyone** 👀 to show one off, like your `/profile`."),
 )
 
 class GuideView(ActionView):
@@ -46,15 +46,17 @@ class GuideView(ActionView):
 # --- The collection book ---
 
 class BookView(ActionView):
-    def __init__(self, cog: "PetBookCog", owner: discord.abc.User, state: dict, world: int):
+    def __init__(self, cog: "PetBookCog", owner: discord.abc.User, state: dict, world: int, private: bool = True):
         super().__init__(timeout=900)
-        self.cog, self.owner, self.state, self.world = cog, owner, state, world
+        self.cog, self.owner, self.state, self.world, self.private = cog, owner, state, world, private
         self.menu = discord.ui.Select(options=[
             discord.SelectOption(label=place.name, value=str(number), emoji=place.emoji, default=number == world, description=f"{sum(key in state['pets'] for key in keys)} of {len(keys)} found")
             for number, place in enumerate(rules.WORLDS, 1) for keys in [self.keys(number)]
         ])
         self.menu.callback = self.pick
         self.add_item(self.menu)
+        if private:
+            self.add_item(ShowButton(self.for_everyone))
 
     @staticmethod
     def keys(world: int) -> list[str]:
@@ -71,9 +73,12 @@ class BookView(ActionView):
         embed.set_footer(text=f"{len(have)} of {len(CREATURES)} pets · {sum(rules.is_shiny(self.state, key) for key in have)} shiny · {sum(self.state['copies'].values())} extra to fuse or trade")
         return {"embed": embed, "view": self, "file": discord.File(io.BytesIO(picture), "book.png")}
 
+    async def for_everyone(self, interaction: discord.Interaction) -> dict:
+        return await BookView(self.cog, self.owner, self.state, self.world, private=False).message()
+
     async def pick(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        message = await BookView(self.cog, self.owner, await self.cog.look(self.owner), int(self.menu.values[0])).message()
+        message = await BookView(self.cog, self.owner, await self.cog.look(self.owner), int(self.menu.values[0]), self.private).message()
         await interaction.edit_original_response(attachments=[message.pop("file")], **message)
 
 class PetBookCog(commands.Cog):
@@ -103,17 +108,17 @@ class PetBookCog(commands.Cog):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def collection(self, interaction: discord.Interaction, member: discord.User = None):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         owner = member or interaction.user
         state = await self.look(owner)
-        await interaction.followup.send(**await BookView(self, owner, state, state["trip"]["world"]).message(), allowed_mentions=NO_PINGS)
+        await interaction.followup.send(**await BookView(self, owner, state, state["trip"]["world"]).message(), ephemeral=True, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="profile", description="A card with someone's best pets, badges and records.")
     @app_commands.describe(member="Whose card to look at")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def profile(self, interaction: discord.Interaction, member: discord.User = None):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         owner = member or interaction.user
         state = await self.look(owner)
         coins = (await self.bot.db.async_get_wallet(owner.id))["coins"]
@@ -136,7 +141,7 @@ class PetBookCog(commands.Cog):
             embed.set_footer(text=f"🤝 {guild['name']} · level {play.guild_level(guild['xp'])}")
         picture = await asyncio.to_thread(pet_picture, main, state["pets"][main][2], rules.stage(state, main), pets.mood(state), state["hat"], state["scene"])
         embed.set_image(url="attachment://pet.gif")
-        await interaction.followup.send(embed=embed, file=discord.File(io.BytesIO(picture), "pet.gif"), allowed_mentions=NO_PINGS)
+        await send_private(interaction, embed=embed, file=discord.File(io.BytesIO(picture), "pet.gif"))
 
 async def setup(bot):
     await bot.add_cog(PetBookCog(bot))
