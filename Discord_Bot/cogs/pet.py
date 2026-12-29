@@ -46,7 +46,7 @@ FINDS = (5, 15)  # Coins the owner finds while playing
 
 def new_pet(name: str, now: int, species: str = None) -> dict:
     """A surprise if no species is given."""
-    species = species or random.choice(EGGS)
+    species = species or random.choices(EGGS, [pet_adventure.RARITY[CREATURES[key].rarity][0] for key in EGGS])[0]
     return pet_adventure.new_adventure(species) | {
         "name": name, "species": species, "born": now, "xp": 0,
         "needs": {need: 60 for need in NEEDS}, "at": now, "hat": None, "scene": "meadow", "owned": ["meadow"], "played": {}, "helpers": {}
@@ -204,15 +204,10 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
         super().__init__()
         self.cog = cog
         self.pet_name = discord.ui.TextInput(max_length=NAME_LENGTH, placeholder="Biscuit")
-        self.species = discord.ui.Select(options=[
-            discord.SelectOption(label="Surprise me", value="surprise", emoji="🎲", default=True),
-            *(discord.SelectOption(label=CREATURES[species].name, value=species) for species in EGGS)
-        ])
-        self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
-        self.add_item(discord.ui.Label(text="What's inside?", description=f"This is your first pet. Your team can find {len(CREATURES) - 4} more.", component=self.species))
+        self.add_item(discord.ui.Label(text="What's its name?", description="Nobody knows what's inside until it hatches. Your team can find many more pets later.", component=self.pet_name))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")
+        await self.cog.hatch(interaction, self.pet_name.value)
 
 def tidy_name(text: str) -> str:
     """Leaves out what Discord would turn into formatting or mentions."""
@@ -275,19 +270,19 @@ class PetCog(commands.Cog):
             raise ActionError("❌ That name doesn't work here. Try another one.")
         return name
 
-    async def hatch(self, interaction: discord.Interaction, name: str, species: str = "surprise"):
+    async def hatch(self, interaction: discord.Interaction, name: str):
         try:
             name = self.allowed_name(interaction, name)
         except ActionError as e:
             await interaction.response.send_message(str(e), ephemeral=True)
             return
         await interaction.response.defer()
-        if not await self.bot.hatch_pet(interaction.user.id, new_pet(name, int(time.time()), species if species in EGGS else None)):
+        if not await self.bot.hatch_pet(interaction.user.id, new_pet(name, int(time.time()))):
             await interaction.followup.send("❌ You already have a pet. Use `/pet` to see it.", ephemeral=True)
             return
         await self.post(interaction, interaction.user.id)
 
-    @app_commands.command(name="pet", description="Shows your own pet, or hatches it the first time. You can visit your friends' pets too.")
+    @app_commands.command(name="pet", description="Shows your own pet, or hatches a random one the first time. You can visit your friends' pets too.")
     @app_commands.describe(member="Whose pet to visit", rename="A new name for your pet")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)

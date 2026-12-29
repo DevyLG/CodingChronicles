@@ -392,11 +392,11 @@ def read(text: str, world: str | None) -> dict[str, Creature]:
 
 STARTING = read(STARTERS, None)
 CREATURES = STARTING | read(FOG, "fog") | read(REALM, "realm") | read(ARC, "arc") | read_extras(EXTRAS)
-# What an egg can hatch into: the starters and a few that are easy to like
-EGGS = (*STARTING, "monocle_crow", "seer_hound", "fog_dweller", "paper_figurine", "shadow_serpent", "dream_steed", "stone_saint", "marvelous_chest", "shrine_cat", "dumpling_hamster", "bamboo_rabbit", "ninja_fox_kit")
-
 # (world, tier) -> its creatures: ten, and the extra ones last
 SETS: dict[tuple[str, int], list[str]] = {}
 for key, creature in CREATURES.items():
     if creature.world:
         SETS.setdefault((creature.world, creature.tier), []).append(key)
+
+# Who can be somebody's first pet: the starters and everyone from the first world, so its food is easy to find
+EGGS = (*STARTING, *(key for (_, tier), keys in SETS.items() if tier == 1 for key in keys))

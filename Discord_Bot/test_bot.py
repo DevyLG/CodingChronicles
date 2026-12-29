@@ -128,7 +128,7 @@ def test_command_groups_appear_only_where_they_work():
     """Discord ignores these settings on subcommands, so the group itself must have them."""
     async def contexts():
         bot = main.MyBot(command_prefix="!", intents=discord.Intents.all())
-        for name in ("autoroles", "filter", "name_enforcement", "tempvoice", "tickets", "welcome", "siegeroulette", "petguilds"):
+        for name in ("autoroles", "filter", "name_enforcement", "tempvoice", "tickets", "welcome", "siegeroulette", "petguilds", "petadmin"):
             module = importlib.import_module(f"cogs.{name}")
             bot.db = MagicMock(async_get_all_temp_voices=AsyncMock(return_value=[]))
             await module.setup(bot)
@@ -140,7 +140,7 @@ def test_command_groups_appear_only_where_they_work():
     server_only, everywhere = ([0], [0]), ([0, 1, 2], [0, 1])
     assert asyncio.run(contexts()) == {
         "autorole": server_only, "filter": server_only, "name": server_only, "tempvoice": server_only,
-        "ticket": server_only, "welcome": server_only, "siegeroulette": everywhere, "guild": everywhere,
+        "ticket": server_only, "welcome": server_only, "siegeroulette": everywhere, "guild": everywhere, "petadmin": everywhere,
     }
 
 
@@ -2109,9 +2109,10 @@ def test_everybody_hatches_their_own_pet_and_earns_nothing_before(tmp_path):
 
         form = (await screen.use("pet", friend)).response.send_modal.call_args.args[0]
         form.pet_name._value = "**Biscuit** <@1>"
-        form.species._values = ["stone_saint"]
+        assert len(form.children) == 1  # Only the name: the pet is a surprise
         await form.on_submit(screen.person(friend))
-        assert "Biscuit @1" in screen.text() and "Stone Saint" in screen.text() and "<@11>'s pet" in screen.text()
+        first = (await screen.bot.db.async_get_pet(11))["species"]
+        assert first in pet_creatures.EGGS and "Biscuit @1" in screen.text() and pet_creatures.CREATURES[first].name in screen.text() and "<@11>'s pet" in screen.text()
         await form.on_submit(screen.person(friend))  # The form was open twice
         await screen.bot.add_to("blocked_words", GUILD, "badword")
         form.pet_name._value = "badword"
@@ -2767,6 +2768,75 @@ def test_only_the_developer_gives_out_free_crates(tmp_path):
         assert [state["boosters"] for state in states] == [{"speed": 1}] * 2 and states[0]["crates"] == {"golden": 2}
     with_pet(tmp_path, play)
 
+def test_first_pets_are_random_and_come_from_the_first_world():
+    first = {pet.new_pet("Biscuit", NOW)["species"] for _ in range(2000)}
+    assert first == set(pet_creatures.EGGS) and len(first) == 34 and {pet_adventure.home(key) for key in first} == {1}
+
+def test_only_the_developer_can_change_pets(tmp_path):
+    async def play(screen, owner, friend):
+        screen.bot.dev_id = 12
+        dev = make_member(screen.guild, 12)
+        group = screen.bot.tree.get_command("petadmin")
+        assert {sub.name for sub in group.commands} == {"give", "edit", "take", "coins", "reset"}
+        for sub in group.commands:
+            assert await discord.utils.maybe_coroutine(sub.checks[0], screen.person(dev))
+            with pytest.raises(discord.app_commands.CheckFailure):  # Not even the server's owner
+                await discord.utils.maybe_coroutine(sub.checks[0], screen.person(owner))
+        cog = screen.bot.get_cog("PetAdminCog")
+        asked = screen.person(owner)
+        asked.namespace = Obj(member=friend, pet=None)
+        assert await cog.their_pets(asked, "") == [] == await cog.its_colors(asked, "")
+        asked.user = dev
+        assert [choice.value for choice in await cog.their_pets(asked, "")] == ["alley_cat"] and await cog.its_colors(asked, "")
+        assert [choice.value for choice in await cog.every_pet(asked, "oni")] == ["oni_tiger"] and len(await cog.every_pet(asked, "")) == 25
+    with_pet(tmp_path, play)
+
+def test_giving_editing_and_taking_pets(tmp_path):
+    async def play(screen, owner, friend):
+        cog, dev = screen.bot.get_cog("PetAdminCog"), make_member(screen.guild, 12)
+        friend.bot = owner.bot = False
+
+        async def use(action, *options, **more):
+            interaction = screen.person(dev)
+            await getattr(cog, action).callback(cog, interaction, *options, **more)
+            return interaction
+        await use("give", friend, "Oni Tiger", 50, 2)
+        assert "got **Oni Tiger** (level 50 Adult, ⭐⭐)" in screen.public[-1]
+        for wrong in (("give", friend, "oni_tiger"), ("give", friend, "Pikachu"), ("give", friend, "the_fool", 1, 0, "neon"), ("edit", friend), ("edit", friend, "the_fool", 5), ("take", friend, "the_fool"), ("edit", owner, None, 5), ("coins", owner, 5)):
+            with pytest.raises(pet.ActionError):
+                await use(*wrong)
+        # Someone without a pet gets it as the first one
+        await use("give", owner, "the_fool", 100)
+        first = await screen.bot.db.async_get_pet(10)
+        assert first["species"] == "the_fool" and list(first["pets"]) == ["the_fool"] and first["pets"]["the_fool"][0] == 100 and 10 in screen.bot.pet_owners
+
+        await use("edit", friend, "oni_tiger", 10, 5, main=True, name="Kuro", hat="crown", scene="night")
+        state = await screen.state()
+        assert (state["species"], state["name"], state["hat"], state["scene"]) == ("oni_tiger", "Kuro", "crown", "night")
+        assert state["pets"]["oni_tiger"][:2] == [10, 5] and pet_adventure.stage(state, "oni_tiger") == 1 and {"crown", "night"} <= set(state["owned"])
+        await use("edit", friend, hat="nothing", stars=0)
+        state = await screen.state()
+        assert state["hat"] is None and state["pets"]["oni_tiger"][:2] == [10, 0]
+        await screen.use("pet", friend)
+        assert "Oni Tiger" in screen.text()
+
+        await use("take", friend, "oni_tiger")
+        state = await screen.state()
+        assert state["species"] == "alley_cat" and list(state["pets"]) == ["alley_cat"] and state["team"] == []
+        with pytest.raises(pet.ActionError, match="only pet"):
+            await use("take", friend, "alley_cat")
+
+        await use("coins", friend, 500)
+        await use("coins", friend, -9000)
+        assert await screen.coins(friend) == 0
+        await use("coins", friend, 70)
+        view = (await use("reset", friend)).response.send_message.call_args.kwargs["view"]
+        assert 11 in screen.bot.pet_owners  # Not before the button
+        await asyncio.gather(*(view.children[0].callback(screen.person(dev)) for _ in range(2)))
+        assert 11 not in screen.bot.pet_owners and await screen.state() is None and await screen.coins(friend) == 70
+        assert (await screen.use("pet", friend)).response.send_modal.called
+    with_pet(tmp_path, play)
+
 def test_gifts_cost_the_giver_and_have_a_limit(tmp_path):
     async def play(screen, owner, friend):
         third, petless = make_member(screen.guild, 12), make_member(screen.guild, 13)
@@ -2896,9 +2966,9 @@ def test_guilds_from_the_first_member_to_the_last(tmp_path):
             interaction.guild_id = GUILD
             if error:
                 with pytest.raises(adventure.ActionError, match=error):
-                    await getattr(cog, name).callback(cog, interaction, *options)
+                    await getattr(cog, action).callback(cog, interaction, *options)
             else:
-                await getattr(cog, name).callback(cog, interaction, *options)
+                await getattr(cog, action).callback(cog, interaction, *options)
             return interaction.followup.send.call_args
         await screen.bot.add_to("blocked_words", GUILD, "badword")
         await run("create", friend, "badword", error="name doesn't work")

@@ -741,6 +741,9 @@ class DatabaseManager:
         cursor = await self._write("INSERT OR IGNORE INTO global_pets (user_id, state_json) VALUES (?, ?)", (user_id, json.dumps(pet)))
         return cursor.rowcount > 0
 
+    async def async_delete_pet(self, user_id: int):
+        await self._write("DELETE FROM global_pets WHERE user_id = ?", (user_id,))
+
     async def async_visit_pet(self, owner_id: int, work, visitor_id: int = None):
         """Runs work(pet, wallet), saves what it changed in both dicts and returns its result. If it raises, nothing changes.
 

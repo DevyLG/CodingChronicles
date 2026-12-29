@@ -253,6 +253,11 @@ class MyBot(commands.Bot):
         self.pet_owners.add(user_id)
         return hatched
 
+    async def remove_pets(self, user_id: int):
+        """All of someone's pets. They keep their coins and can hatch a new one."""
+        await self.db.async_delete_pet(user_id)
+        self.pet_owners.discard(user_id)
+
     # --- Shared checks ---
 
     def runs_bot(self, guild: discord.Guild | None, user_id: int) -> bool:

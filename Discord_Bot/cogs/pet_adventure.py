@@ -426,6 +426,31 @@ def lead(state: dict, key: str):
         state["team"][state["team"].index(key)] = state["species"]
     state["species"] = key
 
+# --- What the developer can do ---
+
+def receive(state: dict, key: str, level: int = 1, stars: int = 0, color: str = None):
+    state["pets"][key] = [level, stars, color or random.choice(CREATURES[key].colors)]
+
+def edit(state: dict, key: str, level: int = None, stars: int = None, color: str = None):
+    """Only changes what is given."""
+    pet = state["pets"][key]
+    if level is not None:
+        state["grown"].pop(key, None)  # So a lower level also makes it younger
+    pet[:] = [new if new is not None else old for old, new in zip(pet, (level, stars, color))]
+
+def take_away(state: dict, key: str):
+    """The strongest pet of the team takes over if it was the main pet."""
+    if key not in state["pets"]:
+        raise ActionError("❌ They don't have that pet.")
+    if len(state["pets"]) == 1:
+        raise ActionError("❌ That's their only pet. Use `/petadmin reset` to let them start over.")
+    if key == state["species"]:
+        lead(state, max(state["team"] or [other for other in state["pets"] if other != key], key=lambda other: fight(state, other)))
+    if key in state["team"]:
+        state["team"].remove(key)
+    del state["pets"][key]
+    state["grown"].pop(key, None)
+
 def strongest_team(state: dict):
     others = sorted((key for key in state["pets"] if key != state["species"]), key=lambda key: -fight(state, key))
     state["team"] = others[:team_size(state) - 1]
