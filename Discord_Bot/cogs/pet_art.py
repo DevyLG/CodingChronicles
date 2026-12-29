@@ -25,6 +25,7 @@ COLORS = {
     "walnut": (0x6E4A6B, 0xC79AB0, 0x4B304C), "raven": (0x3B4066, 0x5D6496, 0x272B49), "dusk": (0x5B3F73, 0x86649F, 0x3E2952),
     "shadow": (0x3A3157, 0x6A5C99, 0x8E5BE0), "blood": (0x5A2436, 0x96485C, 0xE0475B), "onyx": (0x4A4560, 0x77709A, 0x2F2B42),
     "abyss": (0x1F4A5E, 0x3F8495, 0x35C4B5), "lava": (0x51302F, 0xF07A35, 0xFF5B36), "night": (0x2B3266, 0x5661A6, 0xE9C46A),
+    "oni": (0xDB4A3E, 0xFFDDB5, 0x6E1D2C),
 }
 # What glows in the dark ones, whose eyes would not be seen otherwise
 GLOW = {
@@ -974,6 +975,13 @@ def draw_parts(b: Body):
                 under.box(x + side * (4 + step // 2), top - step, x + side * (4 + step // 2) + 1, top - step + 1, 0xC79B63)
             for dx, dy in ((8, 4), (11, 6), (3, 7), (12, 9)):
                 under.box(x + side * dx - 1, top - dy, x + side * dx + 1, top - dy, 0xC79B63)
+        if b.has("tigerstripes"):
+            for dy, long in ((1, 4), (4, 3)):
+                left, right = sorted((x + side * (wide - 1), x + side * (wide - long)))
+                b.pet.box(left, b.head_y + dy, right, b.head_y + dy, b.trim)
+            for dy in (-4, -1, 2):
+                left, right = sorted((x + side * (b.body_w - 1), x + side * (b.body_w - 4)))
+                b.pet.box(left, b.body_y + dy, right, b.body_y + dy, b.trim)
         if b.has("tusks"):
             over.triangle((x + side * 4, b.head_y + 5), (x + side * 6, b.head_y + 6), (x + side * 7, b.head_y), WHITE)
         if b.has("bat"):
@@ -1004,6 +1012,15 @@ def draw_parts(b: Body):
         over.box(edge, GROUND - 17 - b.stage * 2 + b.bob, edge + 1, GROUND - 5, STEEL)
         over.box(edge - 2, GROUND - 5, edge + 3, GROUND - 5, GOLD)
         over.box(edge, GROUND - 4, edge + 1, GROUND - 2, b.trim)
+    if b.has("club"):  # An iron one with studs
+        edge = x - b.body_w - 5
+        over.box(edge - 1, GROUND - 7, edge, GROUND - 1, 0x74452A)
+        over.box(edge - 2, GROUND - 19 - b.stage + b.bob, edge + 1, GROUND - 8, 0x4B4F63)
+        for step in range(3):
+            over.box(edge - 3 + step % 2 * 5, GROUND - 17 - b.stage + step * 4 + b.bob, edge - 3 + step % 2 * 5, GROUND - 16 - b.stage + step * 4 + b.bob, GOLD)
+    if b.has("tigerstripes"):
+        for step in (-3, 0, 3):
+            b.pet.box(x + step, top + 1, x + step, top + (4 if step else 5), b.trim)
     if b.has("shield"):
         edge = x - arm - 3
         over.box(edge - 3, GROUND - 11, edge + 4, GROUND - 6, b.trim)
@@ -1458,6 +1475,35 @@ def team_picture(world: int, team: tuple[tuple[str, str], ...], stage: int, mood
             for (x, y), shade in pet.cells.items():
                 picture.dot(x - CENTER + middle, y + drop, shade)
         frames.append(([[picture.cells.get((x, y), OUTLINE) for x in range(WIDE)] for y in range(HEIGHT)], 45))
+    return write_gif(frames, 4)
+
+# --- The weekend boss ---
+
+NIGHTMARE = (0x120A1E, 0x2A1440, 0x46205E, 0x6B2C74, 0x9C3A74, 0xD9505F, 0xFFA060)  # Dark to light
+BOSS_HEIGHT = 90
+
+def darkened(color: int) -> int:
+    light = ((color >> 16) * 3 + (color >> 8 & 255) * 6 + (color & 255)) / 2560
+    return NIGHTMARE[min(len(NIGHTMARE) - 1, int(light * len(NIGHTMARE)))]
+
+@functools.lru_cache(maxsize=4)
+def boss_picture(species: str) -> bytes:
+    """A legendary pet as a huge nightmare, twice as big as normal, as an animated GIF."""
+    floor, frames = BOSS_HEIGHT - 12, []
+    for beat in range(2):
+        picture = Grid()
+        for y in range(BOSS_HEIGHT):
+            picture.box(0, y, WIDE - 1, y, (0x1B1030, 0x2B1540, 0x431C4C, 0x642850)[min(3, y * 4 // floor)] if y < floor else 0x150C22)
+        picture.oval(124, 20, 13, 13, 0xC23B4E)
+        picture.oval(129, 17, 10, 11, 0x2B1540)
+        for number in range(26):  # Sparks that rise
+            picture.box(number * 61 % WIDE, (number * 29 + 3 - beat * 2) % floor, number * 61 % WIDE, (number * 29 + 3 - beat * 2) % floor + number % 2, 0xFF7A5C if number % 3 else 0xFFC27A)
+        for x in range(0, WIDE, 7):
+            picture.triangle((x, floor), (x + 7, floor), (x + 3, floor - 3 - x * 5 % 6), 0x150C22)
+        for (x, y), shade in draw_pet(species, CREATURES[species].colors[0], 4, "sad", None, beat, False).cells.items():
+            left, top = (x - CENTER) * 2 + WIDE // 2, (y - GROUND) * 2 + floor + 4
+            picture.box(left, top, left + 1, top + 1, darkened(shade))
+        frames.append(([[picture.cells.get((x, y), OUTLINE) for x in range(WIDE)] for y in range(BOSS_HEIGHT)], 55))
     return write_gif(frames, 4)
 
 @functools.lru_cache(maxsize=None)

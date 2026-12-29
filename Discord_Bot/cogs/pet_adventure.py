@@ -167,6 +167,7 @@ nine_tailed_kitsune: Nine Tails, cheer 65 starred
 rumbling_bear: Heavy Steps, bag 70 deep
 sun_god_monkey: Drums of Joy, cheer 75 collector
 silver_instinct_dragon: No Thinking, speed 65 deep
+oni_tiger: Oni Boss, strength 60 commons
 """
 
 class Special(NamedTuple):

@@ -7,7 +7,7 @@ from cogs import pet as pets
 from cogs import pet_adventure, pet_rewards
 from cogs.live import ActionError
 from cogs.logs import log_mod_action
-from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, truncate
+from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, shown_name, truncate
 
 log = logging.getLogger("bot.economy")
 
@@ -238,11 +238,6 @@ class EconomyCog(commands.Cog):
 
     # --- Commands ---
 
-    def shown_name(self, user_id: int) -> str:
-        """For people who may not be in this server, where a mention would only show a number."""
-        user = self.bot.get_user(user_id)
-        return f"**{discord.utils.escape_markdown(truncate(user.display_name, 32))}**" if user else "Someone"
-
     @app_commands.command(name="daily", description="Gives you coins once a day, and more for coming back every day.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -273,7 +268,7 @@ class EconomyCog(commands.Cog):
         if richest:
             medals = ("🥇", "🥈", "🥉")
             embed.add_field(name="Most coins everywhere", inline=False, value="\n".join(
-                f"{medals[place] if place < 3 else f'`{place + 1}.`'} {self.shown_name(user_id)} · {coins:,}" for place, (user_id, coins) in enumerate(richest)
+                f"{medals[place] if place < 3 else f'`{place + 1}.`'} {shown_name(self.bot, user_id)} · {coins:,}" for place, (user_id, coins) in enumerate(richest)
             ))
         embed.add_field(name="How to earn", inline=False, value=(
             f"Chatting: {CHAT_COINS} a minute\nVoice chat with others: {VOICE_COINS} every {VOICE_MINUTES} minutes\n"

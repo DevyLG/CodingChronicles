@@ -100,7 +100,7 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
         menu = ui.ActionRow()
         menu.add_item(WorldMenu(owner_id, [
             discord.SelectOption(label=place.name, value=str(number), emoji=place.emoji, default=number == trip["world"],
-                                 description=f"{place.material} · {sum(key in state['pets'] for group in GROUPS for key in SETS[group, number])} of 30 pets found")
+                                 description=f"{place.material} · {sum(key in state['pets'] for group in GROUPS for key in SETS[group, number])} of {sum(len(SETS[group, number]) for group in GROUPS)} pets found")
             for number, place in enumerate(rules.WORLDS[:state["open"]], 1)
         ]))
         card.add_item(menu)
@@ -255,13 +255,13 @@ class PetsView(SafeView):
         self.places = discord.ui.Select(options=[
             discord.SelectOption(label="My team", value="0", emoji="🧭", default=not world),
             *(discord.SelectOption(label=place.name, value=str(number), emoji=place.emoji, default=number == world,
-                                   description=f"{sum(key in state['pets'] for name in GROUPS for key in SETS[name, number])} of 30 pets found") for number, place in enumerate(rules.WORLDS, 1))
+                                   description=f"{sum(key in state['pets'] for name in GROUPS for key in SETS[name, number])} of {sum(len(SETS[name, number]) for name in GROUPS)} pets found") for number, place in enumerate(rules.WORLDS, 1))
         ])
         self.places.callback = self.pick_place
         self.add_item(self.places)
         if world:
             self.groups = discord.ui.Select(options=[
-                discord.SelectOption(label=name, value=key, emoji=emoji, default=key == group, description=f"{sum(pet in state['pets'] for pet in SETS[key, world])} of 10 found")
+                discord.SelectOption(label=name, value=key, emoji=emoji, default=key == group, description=f"{sum(pet in state['pets'] for pet in SETS[key, world])} of {len(SETS[key, world])} found")
                 for key, (emoji, name) in GROUPS.items()
             ])
             self.groups.callback = self.pick_group

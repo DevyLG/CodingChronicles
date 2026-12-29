@@ -36,6 +36,7 @@ GUILD_VALUES = {
     "honeypot_channels": ("honeypot_channels", "channel_id"),
     "honeypot_log_channels": ("honeypot_log_channels", "channel_id"),
     "mod_log_channels": ("mod_log_channels", "channel_id"),
+    "boss_channels": ("boss_channels", "channel_id"),
     "joinshield_settings": ("joinshield_settings", "min_days"),
     "audit_log_enabled": ("audit_log_settings", "enabled"),
 }
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS enforced_names (
     PRIMARY KEY (guild_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS boss_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
 CREATE TABLE IF NOT EXISTS mod_log_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
 CREATE TABLE IF NOT EXISTS audit_log_settings (guild_id INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS honeypot_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER);
@@ -144,6 +146,15 @@ CREATE TABLE IF NOT EXISTS reminders (
 );
 -- The tables for pets and coins are made in _migrate(), because their first rows come from older tables
 CREATE TABLE IF NOT EXISTS shop_roles (guild_id INTEGER, role_id INTEGER, price INTEGER, PRIMARY KEY (guild_id, role_id));
+-- Small teams of people from any server (cogs/petguilds.py). They have nothing to do with a guild_id
+CREATE TABLE IF NOT EXISTS pet_guilds (pet_guild INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, leader_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pet_guild_members (user_id INTEGER PRIMARY KEY, pet_guild INTEGER NOT NULL, joined INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pet_guild_invites (pet_guild INTEGER, user_id INTEGER, invited INTEGER NOT NULL, PRIMARY KEY (pet_guild, user_id));
+-- One boss each weekend for everybody. weekend is the date of its Friday, and pet_guild the one they were in when they first helped it
+CREATE TABLE IF NOT EXISTS bosses (weekend TEXT PRIMARY KEY, species TEXT NOT NULL, health INTEGER NOT NULL, ends INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS boss_hits (
+    weekend TEXT, user_id INTEGER, damage INTEGER NOT NULL, hits INTEGER NOT NULL, last_at INTEGER NOT NULL, pet_guild INTEGER, PRIMARY KEY (weekend, user_id)
+);
 """
 
 class Giveaway(NamedTuple):
@@ -796,6 +807,12 @@ class DatabaseManager:
         """[(user_id, coins)], most coins first."""
         return await self._fetch("SELECT user_id, coins FROM global_wallets WHERE coins > 0 ORDER BY coins DESC, user_id LIMIT ?", (limit,))
 
+    async def async_get_all_pets(self) -> dict[int, dict]:
+        return {user_id: json.loads(state) for user_id, state in await self._fetch("SELECT user_id, state_json FROM global_pets")}
+
+    async def async_get_all_coins(self) -> dict[int, int]:
+        return dict(await self._fetch("SELECT user_id, coins FROM global_wallets"))
+
     async def async_set_shop_role(self, guild_id: int, role_id: int, price: int, limit: int) -> bool:
         """Sells a role, or changes its price. Returns False if the shop already has limit other roles."""
         cursor = await self._write(
@@ -810,6 +827,130 @@ class DatabaseManager:
     async def async_get_shop_roles(self, guild_id: int) -> dict[int, int]:
         """{role_id: price}"""
         return dict(await self._fetch("SELECT role_id, price FROM shop_roles WHERE guild_id = ? ORDER BY price, role_id", (guild_id,)))
+
+    # --- Pet guilds (cogs/petguilds.py) ---
+
+    async def async_create_pet_guild(self, name: str, user_id: int, price: int, now: int) -> str:
+        """Returns what is in the way, "member", "taken" or "poor", or an empty string if it worked."""
+        def work(conn):
+            if conn.execute("SELECT 1 FROM pet_guild_members WHERE user_id = ?", (user_id,)).fetchone():
+                return "member"
+            if conn.execute("SELECT 1 FROM pet_guilds WHERE name = ?", (name,)).fetchone():
+                return "taken"
+            if not conn.execute("UPDATE global_wallets SET coins = coins - ? WHERE user_id = ? AND coins >= ?", (price, user_id, price)).rowcount:
+                return "poor"
+            guild = conn.execute("INSERT INTO pet_guilds (name, leader_id) VALUES (?, ?)", (name, user_id)).lastrowid
+            conn.execute("INSERT INTO pet_guild_members (user_id, pet_guild, joined) VALUES (?, ?, ?)", (user_id, guild, now))
+            return ""
+        return await self._transact(work)
+
+    async def async_get_pet_guilds(self) -> list[dict]:
+        """[{id, name, leader, members: [user IDs, who joined first comes first]}]"""
+        guilds = {guild: {"id": guild, "name": name, "leader": leader, "members": []} for guild, name, leader in await self._fetch("SELECT pet_guild, name, leader_id FROM pet_guilds")}
+        for guild, user_id in await self._fetch("SELECT pet_guild, user_id FROM pet_guild_members ORDER BY joined, user_id"):
+            if guild in guilds:
+                guilds[guild]["members"].append(user_id)
+        return list(guilds.values())
+
+    async def async_get_pet_guild(self, *, user_id: int = None, name: str = None) -> dict | None:
+        """The guild that someone is in, or the one with this name."""
+        return next((guild for guild in await self.async_get_pet_guilds() if (user_id in guild["members"] if user_id else guild["name"].lower() == name.strip().lower())), None)
+
+    async def async_get_pet_guild_names(self) -> dict[int, str]:
+        return dict(await self._fetch("SELECT pet_guild, name FROM pet_guilds"))
+
+    async def async_rename_pet_guild(self, guild: int, name: str) -> bool:
+        """Returns False if another guild has that name."""
+        cursor = await self._write("UPDATE pet_guilds SET name = ? WHERE pet_guild = ? AND NOT EXISTS (SELECT 1 FROM pet_guilds WHERE name = ? AND pet_guild != ?)", (name, guild, name, guild))
+        return cursor.rowcount > 0
+
+    async def async_invite_to_pet_guild(self, guild: int, user_id: int, now: int):
+        await self._write("INSERT OR REPLACE INTO pet_guild_invites (pet_guild, user_id, invited) VALUES (?, ?, ?)", (guild, user_id, now))
+
+    async def async_join_pet_guild(self, guild: int, user_id: int, limit: int, now: int, lasts: int) -> str:
+        """Accepts an invitation. Returns what is in the way, "invite", "member" or "full", or an empty string if it worked."""
+        def work(conn):
+            conn.execute("DELETE FROM pet_guild_invites WHERE invited < ?", (now - lasts,))
+            if not conn.execute("SELECT 1 FROM pet_guild_invites JOIN pet_guilds USING (pet_guild) WHERE pet_guild = ? AND user_id = ?", (guild, user_id)).fetchone():
+                return "invite"
+            if conn.execute("SELECT 1 FROM pet_guild_members WHERE user_id = ?", (user_id,)).fetchone():
+                return "member"
+            if conn.execute("SELECT COUNT(*) FROM pet_guild_members WHERE pet_guild = ?", (guild,)).fetchone()[0] >= limit:
+                return "full"
+            conn.execute("INSERT INTO pet_guild_members (user_id, pet_guild, joined) VALUES (?, ?, ?)", (user_id, guild, now))
+            conn.execute("DELETE FROM pet_guild_invites WHERE pet_guild = ? AND user_id = ?", (guild, user_id))
+            return ""
+        return await self._transact(work)
+
+    async def async_leave_pet_guild(self, guild: int, user_id: int):
+        """The next person leads if the leader goes, and a guild without people is removed."""
+        def work(conn):
+            conn.execute("DELETE FROM pet_guild_members WHERE pet_guild = ? AND user_id = ?", (guild, user_id))
+            following = conn.execute("SELECT user_id FROM pet_guild_members WHERE pet_guild = ? ORDER BY joined, user_id", (guild,)).fetchone()
+            if following:
+                conn.execute("UPDATE pet_guilds SET leader_id = ? WHERE pet_guild = ? AND leader_id = ?", (following[0], guild, user_id))
+            else:
+                conn.execute("DELETE FROM pet_guilds WHERE pet_guild = ?", (guild,))
+                conn.execute("DELETE FROM pet_guild_invites WHERE pet_guild = ?", (guild,))
+        await self._transact(work)
+
+    # --- The weekend boss (cogs/boss.py) ---
+
+    def _read_bosses(self, conn: sqlite3.Connection, rest: str, params: tuple = ()) -> list[dict]:
+        bosses = [dict(zip(("weekend", "species", "health", "ends", "ended"), row)) for row in conn.execute(f"SELECT weekend, species, health, ends, ended FROM bosses {rest}", params)]
+        for boss in bosses:
+            boss["hits"] = {user_id: hit for user_id, *hit in conn.execute("SELECT user_id, damage, hits, last_at, pet_guild FROM boss_hits WHERE weekend = ?", (boss["weekend"],))}
+        return bosses
+
+    async def async_get_open_bosses(self) -> list[dict]:
+        return await self._transact(lambda conn: self._read_bosses(conn, "WHERE NOT ended"))
+
+    async def async_get_boss(self, weekend: str = None) -> dict | None:
+        """{weekend, species, health, ends, ended, hits: {user: [damage, times, last time, pet guild]}}. The newest one if no weekend is given."""
+        bosses = await self._transact(lambda conn: self._read_bosses(conn, "WHERE weekend = ?", (weekend,)) if weekend else self._read_bosses(conn, "ORDER BY weekend DESC LIMIT 1"))
+        return bosses[0] if bosses else None
+
+    async def async_start_boss(self, weekend: str, species: str, health: int, ends: int) -> bool:
+        """Returns False if that weekend already has one."""
+        return (await self._write("INSERT OR IGNORE INTO bosses (weekend, species, health, ends) VALUES (?, ?, ?, ?)", (weekend, species, health, ends))).rowcount > 0
+
+    async def async_hit_boss(self, weekend: str, user_id: int, damage: int, now: int, wait: int) -> tuple[str, int]:
+        """Returns ("over", 0), ("rest", when they last attacked) or ("hit", the damage of everybody together)."""
+        def work(conn):
+            if not conn.execute("SELECT 1 FROM bosses WHERE weekend = ? AND NOT ended AND ends > ?", (weekend, now)).fetchone():
+                return "over", 0
+            last = conn.execute("SELECT last_at FROM boss_hits WHERE weekend = ? AND user_id = ?", (weekend, user_id)).fetchone()
+            if last and now - last[0] < wait:
+                return "rest", last[0]
+            # The first guild someone fights for counts for the whole weekend, so nobody can hop to the winners
+            conn.execute(
+                "INSERT INTO boss_hits (weekend, user_id, damage, hits, last_at, pet_guild) VALUES (?, ?, ?, 1, ?, (SELECT pet_guild FROM pet_guild_members WHERE user_id = ?)) "
+                "ON CONFLICT (weekend, user_id) DO UPDATE SET damage = damage + excluded.damage, hits = hits + 1, last_at = excluded.last_at, pet_guild = COALESCE(pet_guild, excluded.pet_guild)",
+                (weekend, user_id, damage, now, user_id)
+            )
+            return "hit", conn.execute("SELECT SUM(damage) FROM boss_hits WHERE weekend = ?", (weekend,)).fetchone()[0]
+        return await self._transact(work)
+
+    async def async_end_boss(self, weekend: str, reward) -> bool:
+        """Runs reward(hits, {user: pet} of who helped, whether it was beaten), which changes the pets and returns {user: coins}.
+
+        Returns False if it already ended, so nobody is rewarded twice.
+        """
+        def work(conn):
+            if not conn.execute("UPDATE bosses SET ended = 1 WHERE weekend = ? AND NOT ended", (weekend,)).rowcount:
+                return False
+            boss = self._read_bosses(conn, "WHERE weekend = ?", (weekend,))[0]
+            pets = {}
+            for user_id in boss["hits"]:
+                for (state,) in conn.execute("SELECT state_json FROM global_pets WHERE user_id = ?", (user_id,)):
+                    pets[user_id] = json.loads(state)
+            coins = reward(boss["hits"], pets, sum(hit[0] for hit in boss["hits"].values()) >= boss["health"])
+            conn.executemany("UPDATE global_pets SET state_json = ? WHERE user_id = ?", [(json.dumps(pet), user_id) for user_id, pet in pets.items()])
+            conn.executemany(
+                "INSERT INTO global_wallets (user_id, coins) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET coins = coins + excluded.coins", list(coins.items())
+            )
+            return True
+        return await self._transact(work)
 
     # --- Messages with buttons (cogs/live.py) ---
 

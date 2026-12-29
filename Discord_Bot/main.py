@@ -10,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from cogs.live import ActionError
 from cogs.utils import explain_error, respond
 from db_manager import DatabaseManager
 
@@ -19,7 +20,7 @@ log = logging.getLogger("bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Shared code in the cogs folder that isn't a feature by itself
-NOT_FEATURES = {'utils.py', 'logs.py', 'live.py', 'players.py', 'pet_art.py', 'pet_adventure.py', 'pet_creatures.py', 'pet_rewards.py'}
+NOT_FEATURES = {'utils.py', 'logs.py', 'live.py', 'players.py', 'pet_art.py', 'pet_adventure.py', 'pet_boss.py', 'pet_creatures.py', 'pet_rewards.py'}
 COGS_DIR = os.path.join(BASE_DIR, "cogs")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -57,6 +58,8 @@ class BotCommandTree(app_commands.CommandTree):
             message = f"❌ `{error.value}` isn't a valid value for that option."
         elif isinstance(error, (app_commands.CommandSignatureMismatch, app_commands.CommandNotFound)):
             message = "🔄 This command was just updated. Restart Discord (Ctrl+R) and try again."
+        elif isinstance(original, ActionError):
+            message = str(original)
         else:
             name = interaction.command.qualified_name if interaction.command else "unknown"
             log.error("Error in /%s (server %s)", name, interaction.guild_id, exc_info=original)
@@ -87,6 +90,7 @@ class MyBot(commands.Bot):
         self.honeypot_channels: dict[int, int] = {}
         self.honeypot_log_channels: dict[int, int] = {}
         self.mod_log_channels: dict[int, int] = {}
+        self.boss_channels: dict[int, int] = {}
         self.joinshield_settings: dict[int, int] = {}
         self.audit_log_enabled: dict[int, int] = {}
         self.welcome_settings: dict[int, dict] = {}

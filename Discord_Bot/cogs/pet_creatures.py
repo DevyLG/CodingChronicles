@@ -363,23 +363,39 @@ Sun God Monkey: beast paper round muzzle whip strawhat aura halo
 Silver Instinct Dragon: dragon silver spiky aura stars
 """
 
+# Pets that people asked for, on top of the ten in their set: name: group world rarity shape colors parts
+EXTRAS = """
+Oni Tiger: arc 3 legendary beast oni round muzzle whip horns fangs tigerstripes club
+"""
+
+def key_of(name: str) -> str:
+    return re.sub(r"\W+", "_", name.lower())
+
+def read_extras(text: str) -> dict[str, Creature]:
+    creatures = {}
+    for line in filter(None, text.splitlines()):
+        name, look = line.split(": ")
+        world, tier, rarity, shape, colors, *parts = look.split()
+        creatures[key_of(name)] = Creature(name, world, int(tier), rarity, shape, tuple(colors.split(",")), tuple(parts))
+    return creatures
+
 def read(text: str, world: str | None) -> dict[str, Creature]:
     creatures = {}
     for index, line in enumerate(line for line in text.splitlines() if line):
         name, look = line.split(": ")
         shape, colors, *parts = look.split()
         tier, place = divmod(index, len(RARITIES))
-        creatures[re.sub(r"\W+", "_", name.lower())] = Creature(
+        creatures[key_of(name)] = Creature(
             name, world, tier + 1 if world else 0, RARITIES[place] if world else "common", shape, tuple(colors.split(",")), tuple(parts)
         )
     return creatures
 
 STARTING = read(STARTERS, None)
-CREATURES = STARTING | read(FOG, "fog") | read(REALM, "realm") | read(ARC, "arc")
+CREATURES = STARTING | read(FOG, "fog") | read(REALM, "realm") | read(ARC, "arc") | read_extras(EXTRAS)
 # What an egg can hatch into: the starters and a few that are easy to like
 EGGS = (*STARTING, "monocle_crow", "seer_hound", "fog_dweller", "paper_figurine", "shadow_serpent", "dream_steed", "stone_saint", "marvelous_chest", "shrine_cat", "dumpling_hamster", "bamboo_rabbit", "ninja_fox_kit")
 
-# (world, tier) -> the ten creatures
+# (world, tier) -> its creatures: ten, and the extra ones last
 SETS: dict[tuple[str, int], list[str]] = {}
 for key, creature in CREATURES.items():
     if creature.world:

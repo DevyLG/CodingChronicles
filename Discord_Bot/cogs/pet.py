@@ -203,7 +203,7 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
             *(discord.SelectOption(label=CREATURES[species].name, value=species) for species in EGGS)
         ])
         self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
-        self.add_item(discord.ui.Label(text="What's inside?", description="This is your first pet. Your team can find 300 more.", component=self.species))
+        self.add_item(discord.ui.Label(text="What's inside?", description=f"This is your first pet. Your team can find {len(CREATURES) - 4} more.", component=self.species))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")

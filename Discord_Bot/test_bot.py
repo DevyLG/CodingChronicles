@@ -22,7 +22,7 @@ import discord
 import pytest
 
 import main
-from cogs import adventure, announcements, antispam, autoroles, checkpoint, crates, economy, giveaways, pet, pet_adventure, pet_art, pet_creatures, pet_rewards, players, polls, siegeroulette, squads, tempvoice, tournament, utility
+from cogs import adventure, announcements, antispam, autoroles, boss, checkpoint, crates, economy, giveaways, leaderboard, luck, pet, pet_adventure, pet_art, pet_boss, pet_creatures, pet_rewards, players, polls, siegeroulette, squads, tempvoice, tournament, utility
 from cogs.filter import find_blocked_words
 from db_manager import DatabaseManager
 
@@ -128,7 +128,7 @@ def test_command_groups_appear_only_where_they_work():
     """Discord ignores these settings on subcommands, so the group itself must have them."""
     async def contexts():
         bot = main.MyBot(command_prefix="!", intents=discord.Intents.all())
-        for name in ("autoroles", "filter", "name_enforcement", "tempvoice", "tickets", "welcome", "siegeroulette"):
+        for name in ("autoroles", "filter", "name_enforcement", "tempvoice", "tickets", "welcome", "siegeroulette", "petguilds"):
             module = importlib.import_module(f"cogs.{name}")
             bot.db = MagicMock(async_get_all_temp_voices=AsyncMock(return_value=[]))
             await module.setup(bot)
@@ -140,7 +140,7 @@ def test_command_groups_appear_only_where_they_work():
     server_only, everywhere = ([0], [0]), ([0, 1, 2], [0, 1])
     assert asyncio.run(contexts()) == {
         "autorole": server_only, "filter": server_only, "name": server_only, "tempvoice": server_only,
-        "ticket": server_only, "welcome": server_only, "siegeroulette": everywhere,
+        "ticket": server_only, "welcome": server_only, "siegeroulette": everywhere, "guild": everywhere,
     }
 
 
@@ -2298,7 +2298,7 @@ def test_pets_work_in_dms_and_servers_without_the_bot(tmp_path):
             assert "party hat" in await screen.buy(user, "party")
             screen.person = make
         assert await screen.coins(owner) == 10
-        assert [screen.bot.tree.get_command(name).allowed_installs.user for name in ("pet", "adventure", "shop", "wallet", "daily", "pay", "giftcrate", "shoprole")] == [True] * 7 + [False]
+        assert [screen.bot.tree.get_command(name).allowed_installs.user for name in ("pet", "adventure", "shop", "wallet", "daily", "pay", "giftcrate", "boss", "leaderboard", "coinflip", "slots", "shoprole")] == [True] * 11 + [False]
     with_pet(tmp_path, play)
 
 def test_saves_from_several_servers_become_one(tmp_path):
@@ -2335,7 +2335,7 @@ def test_the_pet_and_its_buttons_survive_a_restart(tmp_path):
             await bot.hatch_pet(11, make_pet())
         async with running_bot(tmp_path) as bot:
             assert bot.pet_owners == {11}
-            for button in ("serverpet:feed:11", "adventure:unload:11", "adventureworld:11", "serverpet:feed", "serverden:pat", "serverdenmenu:10:11"):
+            for button in ("serverpet:feed:11", "adventure:unload:11", "adventureworld:11", "petboss:hit", "petguild:join:3:11", "serverpet:feed", "serverden:pat", "serverdenmenu:10:11"):
                 assert any(pattern.fullmatch(button) for pattern in bot._connection._view_store._dynamic_items)
     asyncio.run(run())
 
@@ -2347,11 +2347,11 @@ HAPPY_NEEDS = {need: 100 for need in pet.NEEDS}
 def owns(*keys, level=1):
     return {key: [level, 0, pet_creatures.CREATURES[key].colors[0]] for key in keys}
 
-def test_there_are_a_hundred_pets_in_each_group_and_no_two_look_alike():
+def test_every_group_has_its_pets_and_no_two_look_alike():
     sets = pet_creatures.SETS
-    assert {group: sum(len(keys) for (g, _), keys in sets.items() if g == group) for group in pet_creatures.WORLDS} == {"fog": 100, "realm": 100, "arc": 100}
-    assert len(sets) == 30 and {len(keys) for keys in sets.values()} == {10} and set(pet_creatures.EGGS) <= set(pet_creatures.CREATURES)
-    assert len(pet_adventure.WORLDS) == pet_creatures.TIERS == len(pet_art.BACKDROPS) and len(pet_creatures.CREATURES) == 304
+    assert {group: sum(len(keys) for (g, _), keys in sets.items() if g == group) for group in pet_creatures.WORLDS} == {"fog": 100, "realm": 100, "arc": 101}
+    assert len(sets) == 30 and {len(keys) for keys in sets.values()} == {10, 11} and set(pet_creatures.EGGS) <= set(pet_creatures.CREATURES)
+    assert len(pet_adventure.WORLDS) == pet_creatures.TIERS == len(pet_art.BACKDROPS) and len(pet_creatures.CREATURES) == 305
     looks = {}
     for key, creature in pet_creatures.CREATURES.items():
         assert re.fullmatch(r"[a-z_]{2,27}", key)  # So it fits in an emoji's name
@@ -2378,8 +2378,8 @@ def test_every_detail_of_a_pet_is_drawn(monkeypatch):
 def test_every_legendary_pet_has_a_power_nobody_else_has():
     legendary = {key for key, creature in pet_creatures.CREATURES.items() if creature.rarity == "legendary"}
     specials = pet_adventure.SPECIALS
-    assert set(specials) == legendary and len(legendary) == 60
-    assert len({(s.power, s.test) for s in specials.values()}) == len({s.title for s in specials.values()}) == 60
+    assert set(specials) == legendary and len(legendary) == 61
+    assert len({(s.power, s.test) for s in specials.values()}) == len({s.title for s in specials.values()}) == 61
     assert {s.power for s in specials.values()} == set(pet_adventure.POWERS) and {s.test for s in specials.values()} <= set(pet_adventure.TESTS)
     for keys in pet_creatures.SETS.values():
         assert {pet_adventure.POWER_OF[key] for key in keys} == set(pet_adventure.POWERS)
@@ -2761,6 +2761,210 @@ def test_gifts_cost_the_giver_and_have_a_limit(tmp_path):
         assert (await crates_of(friend))["crates"] == {"crate": 3} == (await crates_of(third))["crates"]
     with_pet(tmp_path, play)
 
+# --- Guilds, the weekend boss, leaderboards and luck ---
+
+FRIDAY = int(time.mktime((2027, 1, 1, 18, 0, 0, 0, 0, -1)))
+
+def test_a_boss_comes_every_friday_evening_and_stays_until_sunday_evening():
+    end = int(time.mktime((2027, 1, 3, 20, 0, 0, 0, 0, -1)))
+    for now in (FRIDAY - 3 * 86400, FRIDAY - 1, FRIDAY, FRIDAY + 86400, end - 1):
+        assert pet_boss.weekend(now) == ("2027-01-01", FRIDAY, end)
+    for now in (end, end + 3600, end + 86400):
+        assert pet_boss.weekend(now)[:2] == ("2027-01-08", FRIDAY + 7 * 86400)
+    names = {pet_boss.pick_boss(f"2027-{month:02}-01") for month in range(1, 13)}
+    assert len(names) > 6 and {pet_creatures.CREATURES[name].rarity for name in names} == {"legendary"}
+
+def test_a_strong_team_helps_more_but_does_not_win_alone():
+    weak, strong = make_pet(), make_pet(pets=owns("alley_cat", level=50), rank=9)
+    assert 2 < pet_boss.power(strong) / pet_boss.power(weak) < 5
+    gone = make_pet(at=NOW - 30 * 86400)
+    assert pet_boss.health([weak, weak, gone], NOW) == round(16 * pet_boss.power(weak)) and pet_boss.health([], NOW) == 800
+    hits = {1: [500, 1, 0, 7], 2: [100, 1, 0, 8], 3: [100, 1, 0, 8], 4: [900, 1, 0, None]}
+    assert pet_boss.by_guild(hits) == [(8, 200)]  # Somebody alone in a guild can't win for it
+
+def fight(tmp_path, monkeypatch, play):
+    """play(screen, owner, friend, clock) with a boss whose time has come. clock.now can be moved."""
+    async def run(screen, owner, friend):
+        clock = Obj(now=FRIDAY + 60)
+        monkeypatch.setattr(time, "time", lambda: clock.now)
+        await screen.bot.db.async_visit_pets(None, lambda states, wallet: [state.update(at=clock.now) for state in states.values()])
+        screen.bot.get_user = {member.id: member for member in screen.guild.members_here}.get
+        await play(screen, owner, friend, clock, screen.bot.get_cog("BossCog"))
+    with_pet(tmp_path, run)
+
+async def attack(screen, member):
+    interaction = screen.person(member)
+    interaction.response.is_done.return_value = True
+    button = next(b for b in screen.card.walk_children() if getattr(b, "action", None) == "hit")
+    await button.callback(interaction)
+    return interaction.followup.send.call_args.args[0]
+
+def test_beating_the_boss_together(tmp_path, monkeypatch):
+    async def play(screen, owner, friend, clock, cog):
+        third = make_member(screen.guild, 12)
+        await screen.hatch(owner)
+        await screen.hatch(third)
+        await screen.bot.db.async_visit_pets(None, lambda states, wallet: [state.update(at=clock.now) for state in states.values()])
+        channel = make_channel()
+        screen.guild.get_channel = {CHANNEL: channel}.get
+        await screen.bot.set_value("boss_channels", GUILD, CHANNEL)
+        clock.now = FRIDAY - 60
+        await cog.check(clock.now)
+        assert "next boss comes" in (await screen.use("boss", friend)).followup.send.call_args.args[0]
+        clock.now = FRIDAY + 60
+        for _ in range(2):
+            await cog.check(clock.now)
+        assert channel.send.await_count == 2 and "new boss" in channel.send.call_args_list[0].args[0]
+
+        db = screen.bot.db
+        await db.async_add_coins([owner.id], 200)
+        assert await db.async_create_pet_guild("Night Owls", owner.id, 200, 1) == ""
+        await db.async_invite_to_pet_guild(1, friend.id, clock.now)
+        assert await db.async_join_pet_guild(1, friend.id, 5, clock.now, 60) == ""
+        await screen.use("boss", third)
+        assert "Nightmare" in screen.text() and screen.picture.filename == "boss.gif"
+        told = await asyncio.gather(*(attack(screen, third) for _ in range(2)))
+        assert sum("hit for" in text for text in told) == 1 and sum("resting" in text for text in told) == 1
+        petless = make_member(screen.guild, 13)
+        assert "don't have a pet" in await attack(screen, petless)
+        for _ in range(40):
+            for member in (owner, friend):
+                last = await attack(screen, member) if "beaten" not in told[-1] else told[-1]
+                told.append(last)
+            clock.now += pet_boss.HIT_WAIT
+            if "beaten" in last:
+                break
+        assert "beaten" in told[-1] and "Night Owls" in screen.text() and "**beaten!**" in screen.text()
+        await cog.finish("2027-01-01")  # Again
+        await cog.check(clock.now)
+        crates_of = [(await db.async_get_pet(member.id))["crates"] for member in (owner, friend, third)]
+        assert crates_of == [{"golden": 1}, {"golden": 1}, {"crate": 1}]
+        assert [await screen.coins(member) for member in (owner, friend, third)] == [200, 200, 200]
+        assert channel.send.await_count == 4 and "is over" in channel.send.call_args_list[2].args[0]
+        assert "next boss comes" in (await screen.use("boss", friend)).followup.send.call_args.args[0]
+    fight(tmp_path, monkeypatch, play)
+
+def test_a_boss_that_gets_away_still_leaves_crates(tmp_path, monkeypatch):
+    async def play(screen, owner, friend, clock, cog):
+        await cog.check(clock.now)
+        await screen.bot.db.async_hit_boss("2027-01-01", friend.id, 5, clock.now, 60)
+        clock.now += 4 * 86400  # The bot was off when it ended
+        assert (await screen.bot.db.async_hit_boss("2027-01-01", friend.id, 5, clock.now, 60))[0] == "over"
+        await cog.check(clock.now)
+        assert (await screen.state())["crates"] == {"crate": 1} and await screen.coins(friend) == 0
+        await screen.use("boss", friend)
+        assert "it got away" in screen.text()
+    fight(tmp_path, monkeypatch, play)
+
+def test_guilds_from_the_first_member_to_the_last(tmp_path):
+    async def play(screen, owner, friend):
+        cog, third = screen.bot.get_cog("guild"), make_member(screen.guild, 12)
+        db = screen.bot.db
+        await screen.hatch(owner)
+        await screen.hatch(third)
+        await db.async_add_coins([friend.id, owner.id], 300)
+
+        async def run(name, member, *options, error=None):
+            interaction = screen.person(member)
+            interaction.guild_id = GUILD
+            if error:
+                with pytest.raises(adventure.ActionError, match=error):
+                    await getattr(cog, name).callback(cog, interaction, *options)
+            else:
+                await getattr(cog, name).callback(cog, interaction, *options)
+            return interaction.followup.send.call_args
+        await screen.bot.add_to("blocked_words", GUILD, "badword")
+        await run("create", friend, "badword", error="name doesn't work")
+        await run("show", friend, error="not in a guild")
+        await run("create", friend, "Night Owls")
+        assert await screen.coins(friend) == 100
+        await run("create", owner, "night owls", error="already a guild")
+        await run("create", third, "Poor People", error="enough")
+        await run("invite", owner, third, error="not in a guild")
+
+        sent = await run("invite", friend, owner)
+        button = sent.kwargs["view"].children[0]
+        for who, text in ((third, "someone else"), (owner, None), (owner, "doesn't work anymore")):
+            interaction = screen.person(who)
+            await button.callback(interaction)
+            if text:
+                assert text in str(interaction.response.send_message.call_args or interaction.followup.send.call_args)
+        await run("invite", owner, third, error="can do that")
+        await run("rename", friend, "Day Owls")
+        await run("rename", friend, "Mine Now", "Day Owls", error="only rename your own")
+        assert "2 of 5" in (await run("show", third, "day owls")).kwargs["embed"].footer.text
+        await run("kick", friend, friend, error="someone else")
+        await run("invite", friend, third)
+        await run("leave", friend)  # The next one leads
+        guild = await db.async_get_pet_guild(user_id=owner.id)
+        assert guild["leader"] == owner.id and guild["members"] == [owner.id]
+        assert await db.async_join_pet_guild(guild["id"], third.id, 1, int(time.time()), 60) == "full"
+        assert await db.async_join_pet_guild(guild["id"], third.id, 5, int(time.time()) + 100, 60) == "invite"  # Too late
+        await run("leave", owner)
+        assert await db.async_get_pet_guilds() == [] and await db.async_get_pet_guild(name="Day Owls") is None
+    with_pet(tmp_path, play)
+
+def test_the_leaderboard_ranks_people_and_guilds(tmp_path):
+    async def play(screen, owner, friend):
+        far = MagicMock(id=77, display_name="Far *away*")
+        await screen.hatch(owner, rank=3)
+        await screen.hatch(far, rank=1)
+        await screen.bot.db.async_add_coins([friend.id], 500)
+        await screen.bot.db.async_create_pet_guild("Night Owls", friend.id, 200, 1)
+        screen.bot.get_user = {10: owner, 11: friend, 77: far}.get
+        await screen.use("leaderboard", friend, "rank")
+        board = screen.shop.embed.description.splitlines()
+        assert len(board) == 3 and "Sequence 7" in board[0] and "Far \\*away" in board[1] and "everywhere" in screen.shop.embed.title
+        await screen.click(friend, "Show only this server")
+        assert len(screen.shop.embed.description.splitlines()) == 2 and "in Test Server" in screen.shop.embed.title
+        assert screen.bot.get_cog("LeaderboardCog") and "300" in await screen.choose(friend, "menu", "pick", "coins")
+        assert "· 1 pet" in await screen.choose(friend, "menu", "pick", "pets")
+        assert "Night Owls" in await screen.choose(friend, "menu", "pick", "guilds") and len(screen.shop.view.children) == 1
+        for number in range(100, 115):
+            await screen.hatch(Obj(id=number), rank=5)
+        await screen.use("leaderboard", friend, "rank")
+        assert screen.shop.embed.description.splitlines()[-1].startswith("`18.`")
+    with_pet(tmp_path, play)
+
+def test_slots_and_coinflip_pay_what_they_say():
+    chances = [(1 if len(set(reels)) == 2 else luck.REELS[reels[0]] if len(set(reels)) == 1 else 0) for reels in __import__("itertools").product(luck.REELS, repeat=3)]
+    assert sum(chances) / len(chances) == pytest.approx(0.89, abs=0.005)
+    random.seed(4)
+    assert sum(luck.spin(10)[0] for _ in range(60000)) / 600000 == pytest.approx(0.89, abs=0.05)
+    assert {luck.flip("heads", 50) for _ in range(60)} == {(100, "heads"), (0, "tails")}
+
+def test_nobody_loses_more_than_the_limit_in_a_day():
+    p, w = make_pet(), purse(5000)
+    lose, win = lambda bet: (0, "x"), lambda bet: (bet * 2, "x")
+    for _ in range(2):
+        luck.play(p, w, 500, NOW, lose)
+    with pytest.raises(pet.ActionError, match="lose at most 1,000"):
+        luck.play(p, w, 1, NOW, win)
+    assert w["coins"] == 4000
+    luck.play(p, w, 500, NOW + 86400, lose)
+    luck.play(p, w, 300, NOW + 86400, win)
+    assert p["bets"][1] == 200 and w["coins"] == 3800
+    with pytest.raises(pet.ActionError, match="up to 800"):
+        luck.play(p, w, 801, NOW + 86400, win)
+    with pytest.raises(pet.ActionError, match="costs 500"):
+        luck.play(p, purse(10), 500, NOW + 2 * 86400, win)
+
+def test_betting_from_discord(tmp_path):
+    async def play(screen, owner, friend):
+        await screen.bot.db.async_add_coins([friend.id], 100)
+        await screen.use("coinflip", friend, 100, "heads")
+        coins = await screen.coins(friend)
+        assert coins in (0, 200) and f"You have {coins} now" in screen.public[-1]
+        await screen.bot.db.async_add_coins([friend.id], 100)
+        await screen.use("slots", friend, 50)
+        assert "🎰" in screen.public[-1]
+    with_pet(tmp_path, play)
+
+def test_boss_pictures_are_gifs():
+    for species in ("oni_tiger", "the_fool", "sun_devourer"):
+        picture = pet_art.boss_picture(species)
+        assert picture.startswith(b"GIF89a") and picture.endswith(b"\x3b") and len(picture) < 60_000
+
 def test_team_pictures_of_every_world_are_gifs():
     for world in range(1, 11):
         team = [(key, pet_creatures.CREATURES[key].colors[0]) for key in list(pet_creatures.CREATURES)[world::60]][:1 + world % 5]
@@ -2778,4 +2982,4 @@ def test_creature_pictures_are_uploaded_only_once(monkeypatch):
     bot = MagicMock(fetch_application_emojis=AsyncMock(side_effect=lambda: list(on_discord)), create_application_emoji=AsyncMock(side_effect=create))
     asyncio.run(adventure.upload_creature_emojis(bot))
     asyncio.run(adventure.upload_creature_emojis(bot))
-    assert len(on_discord) == len(adventure.creature_emojis) == bot.create_application_emoji.await_count == 304
+    assert len(on_discord) == len(adventure.creature_emojis) == bot.create_application_emoji.await_count == 305

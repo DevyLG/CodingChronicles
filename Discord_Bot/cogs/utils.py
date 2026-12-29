@@ -132,6 +132,11 @@ def number_repeats(names: list[str], limit: int) -> list[str]:
         result.append(name if seen[name] == 1 else f"{name[:limit - 5]} ({seen[name]})")
     return result
 
+def shown_name(bot, user_id: int) -> str:
+    """For people who may not be in this server, where a mention would only show a number."""
+    user = bot.get_user(user_id)
+    return f"**{discord.utils.escape_markdown(truncate(user.display_name, 32))}**" if user else "Someone"
+
 def user_label(user: discord.abc.User) -> str:
     return f"{user.mention} ({user} / {user.id})"
 
@@ -149,9 +154,9 @@ async def respond(interaction: discord.Interaction, content: str):
     """Privately replies whether or not the interaction was already answered."""
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(content, ephemeral=True)
+            await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         else:
-            await interaction.response.send_message(content, ephemeral=True)
+            await interaction.response.send_message(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as e:
         log.warning("Could not reply to an interaction: %s", e)
 
