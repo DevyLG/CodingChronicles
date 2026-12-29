@@ -142,13 +142,7 @@ CREATE TABLE IF NOT EXISTS reminders (
     reminder_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, channel_id INTEGER,
     message TEXT, due_time INTEGER, interval_seconds INTEGER DEFAULT 0
 );
--- Everybody has their own pets in each server. state_json is described in cogs/pet.py.
--- The tables pets, own_pets and wallets in older databases are from before the adventures, and nothing uses them
-CREATE TABLE IF NOT EXISTS pet_saves (guild_id INTEGER, user_id INTEGER, state_json TEXT NOT NULL, PRIMARY KEY (guild_id, user_id));
-CREATE TABLE IF NOT EXISTS purses (
-    guild_id INTEGER, user_id INTEGER, coins INTEGER NOT NULL DEFAULT 0 CHECK (coins >= 0),
-    daily_at INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id)
-);
+-- The tables for pets and coins are made in _migrate(), because their first rows come from older tables
 CREATE TABLE IF NOT EXISTS shop_roles (guild_id INTEGER, role_id INTEGER, price INTEGER, PRIMARY KEY (guild_id, role_id));
 """
 
@@ -358,6 +352,23 @@ class DatabaseManager:
                 "WHERE json_valid(state_json)", (int(time.time()),)
             )
 
+        # Everybody has one team of pets and one wallet for all servers. state_json is described in cogs/pet.py.
+        # The tables pets, own_pets, wallets, pet_saves and purses are from when it was per server, and nothing uses them anymore
+        if not has_table("global_pets"):
+            conn.execute("CREATE TABLE global_pets (user_id INTEGER PRIMARY KEY, state_json TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE global_wallets (user_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0 CHECK (coins >= 0), "
+                "daily_at INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0)"
+            )
+            if has_table("pet_saves"):
+                from cogs.pet_adventure import combine
+                log.info("Upgrading pets and coins: one team and wallet for all servers")
+                saves = {}
+                for user_id, state in conn.execute("SELECT user_id, state_json FROM pet_saves ORDER BY guild_id"):
+                    saves.setdefault(user_id, []).append(json.loads(state))
+                conn.executemany("INSERT INTO global_pets VALUES (?, ?)", [(user_id, json.dumps(combine(states))) for user_id, states in saves.items()])
+                conn.execute("INSERT INTO global_wallets SELECT user_id, SUM(coins), MAX(daily_at), MAX(streak) FROM purses GROUP BY user_id")
+
         add_column("giveaways", "required_role_id", "INTEGER")
         add_column("giveaways", "winners_json", "TEXT")
         add_column("reminders", "interval_seconds", "INTEGER DEFAULT 0")
@@ -387,7 +398,7 @@ class DatabaseManager:
                 data[name] = {channel_id for (channel_id,) in conn.execute("SELECT channel_id FROM channel_toggles WHERE mode = ?", (mode,))}
 
             data["temp_generators"] = {channel_id for (channel_id,) in conn.execute("SELECT channel_id FROM temp_voice_generators")}
-            data["pet_owners"] = set(conn.execute("SELECT guild_id, user_id FROM pet_saves"))
+            data["pet_owners"] = {user_id for (user_id,) in conn.execute("SELECT user_id FROM global_pets")}
             data["enforced_names"] = {}
             for guild_id, user_id, nickname, state in conn.execute("SELECT guild_id, user_id, nickname, enforcement_state FROM enforced_names"):
                 data["enforced_names"].setdefault(guild_id, {})[user_id] = (nickname, state)
@@ -714,12 +725,12 @@ class DatabaseManager:
 
     # --- Pet & coins ---
 
-    async def async_create_pet(self, guild_id: int, user_id: int, pet: dict) -> bool:
+    async def async_create_pet(self, user_id: int, pet: dict) -> bool:
         """Returns False if they already have one."""
-        cursor = await self._write("INSERT OR IGNORE INTO pet_saves (guild_id, user_id, state_json) VALUES (?, ?, ?)", (guild_id, user_id, json.dumps(pet)))
+        cursor = await self._write("INSERT OR IGNORE INTO global_pets (user_id, state_json) VALUES (?, ?)", (user_id, json.dumps(pet)))
         return cursor.rowcount > 0
 
-    async def async_visit_pet(self, guild_id: int, owner_id: int, work, visitor_id: int = None):
+    async def async_visit_pet(self, owner_id: int, work, visitor_id: int = None):
         """Runs work(pet, wallet), saves what it changed in both dicts and returns its result. If it raises, nothing changes.
 
         The wallet is the visitor's, or the owner's if there is none. It has coins, daily_at and streak.
@@ -727,54 +738,54 @@ class DatabaseManager:
         user_id = visitor_id or owner_id
 
         def visit(conn):
-            row = conn.execute("SELECT state_json FROM pet_saves WHERE guild_id = ? AND user_id = ?", (guild_id, owner_id)).fetchone()
+            row = conn.execute("SELECT state_json FROM global_pets WHERE user_id = ?", (owner_id,)).fetchone()
             if row is None:
-                raise LookupError(f"{owner_id} has no pet in server {guild_id}")
+                raise LookupError(f"{owner_id} has no pet")
             pet = json.loads(row[0])
-            saved = conn.execute("SELECT coins, daily_at, streak FROM purses WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()
+            saved = conn.execute("SELECT coins, daily_at, streak FROM global_wallets WHERE user_id = ?", (user_id,)).fetchone()
             wallet = dict(zip(("coins", "daily_at", "streak"), saved or (0, 0, 0)))
             result = work(pet, wallet)
-            conn.execute("UPDATE pet_saves SET state_json = ? WHERE guild_id = ? AND user_id = ?", (json.dumps(pet), guild_id, owner_id))
+            conn.execute("UPDATE global_pets SET state_json = ? WHERE user_id = ?", (json.dumps(pet), owner_id))
             conn.execute(
-                "INSERT OR REPLACE INTO purses (guild_id, user_id, coins, daily_at, streak) VALUES (?, ?, ?, ?, ?)",
-                (guild_id, user_id, wallet["coins"], wallet["daily_at"], wallet["streak"])
+                "INSERT OR REPLACE INTO global_wallets (user_id, coins, daily_at, streak) VALUES (?, ?, ?, ?)",
+                (user_id, wallet["coins"], wallet["daily_at"], wallet["streak"])
             )
             return result
         return await self._transact(visit)
 
-    async def async_get_pet(self, guild_id: int, user_id: int) -> dict | None:
-        row = await self._fetch_one("SELECT state_json FROM pet_saves WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+    async def async_get_pet(self, user_id: int) -> dict | None:
+        row = await self._fetch_one("SELECT state_json FROM global_pets WHERE user_id = ?", (user_id,))
         return json.loads(row[0]) if row else None
 
-    async def async_add_coins(self, guild_id: int, user_ids, amount: int):
+    async def async_add_coins(self, user_ids, amount: int):
         def work(conn):
             conn.executemany(
-                "INSERT INTO purses (guild_id, user_id, coins) VALUES (?, ?, ?) "
-                "ON CONFLICT (guild_id, user_id) DO UPDATE SET coins = coins + excluded.coins", [(guild_id, user_id, amount) for user_id in user_ids]
+                "INSERT INTO global_wallets (user_id, coins) VALUES (?, ?) "
+                "ON CONFLICT (user_id) DO UPDATE SET coins = coins + excluded.coins", [(user_id, amount) for user_id in user_ids]
             )
         await self._transact(work)
 
-    async def async_pay(self, guild_id: int, payer_id: int, receiver_id: int, amount: int) -> bool:
+    async def async_pay(self, payer_id: int, receiver_id: int, amount: int) -> bool:
         """Moves coins between two people. Returns False if the payer doesn't have enough."""
         def work(conn):
             taken = conn.execute(
-                "UPDATE purses SET coins = coins - ? WHERE guild_id = ? AND user_id = ? AND coins >= ?", (amount, guild_id, payer_id, amount)
+                "UPDATE global_wallets SET coins = coins - ? WHERE user_id = ? AND coins >= ?", (amount, payer_id, amount)
             ).rowcount
             if taken:
                 conn.execute(
-                    "INSERT INTO purses (guild_id, user_id, coins) VALUES (?, ?, ?) "
-                    "ON CONFLICT (guild_id, user_id) DO UPDATE SET coins = coins + excluded.coins", (guild_id, receiver_id, amount)
+                    "INSERT INTO global_wallets (user_id, coins) VALUES (?, ?) "
+                    "ON CONFLICT (user_id) DO UPDATE SET coins = coins + excluded.coins", (receiver_id, amount)
                 )
             return taken > 0
         return await self._transact(work)
 
-    async def async_get_wallet(self, guild_id: int, user_id: int) -> dict:
-        row = await self._fetch_one("SELECT coins, daily_at, streak FROM purses WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+    async def async_get_wallet(self, user_id: int) -> dict:
+        row = await self._fetch_one("SELECT coins, daily_at, streak FROM global_wallets WHERE user_id = ?", (user_id,))
         return dict(zip(("coins", "daily_at", "streak"), row or (0, 0, 0)))
 
-    async def async_get_richest(self, guild_id: int, limit: int) -> list[tuple[int, int]]:
+    async def async_get_richest(self, limit: int) -> list[tuple[int, int]]:
         """[(user_id, coins)], most coins first."""
-        return await self._fetch("SELECT user_id, coins FROM purses WHERE guild_id = ? AND coins > 0 ORDER BY coins DESC, user_id LIMIT ?", (guild_id, limit))
+        return await self._fetch("SELECT user_id, coins FROM global_wallets WHERE coins > 0 ORDER BY coins DESC, user_id LIMIT ?", (limit,))
 
     async def async_set_shop_role(self, guild_id: int, role_id: int, price: int, limit: int) -> bool:
         """Sells a role, or changes its price. Returns False if the shop already has limit other roles."""

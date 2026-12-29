@@ -211,6 +211,21 @@ def new_adventure(species: str) -> dict:
         "bag_level": 0, "materials": {}, "eggs": {}, "dry": {}, "rank": 0
     }
 
+def combine(saves: list[dict]) -> dict:
+    """One save out of the ones someone had in different servers. The furthest one leads, and nothing the others found is lost."""
+    best, *others = sorted(saves, key=lambda state: (state["rank"], state["open"], state["xp"]), reverse=True)
+    for state in others:
+        trip = state["trip"]
+        add(state["materials"], trip["world"], int(trip["bag"]))
+        for key, (level, stars, color) in state["pets"].items():
+            mine = best["pets"].setdefault(key, [level, stars, color])
+            mine[:2] = max(mine[0], level), max(mine[1], stars)
+        for kind in ("materials", "eggs"):
+            for world, amount in state[kind].items():
+                best[kind][world] = best[kind].get(world, 0) + amount
+        best["owned"] += [key for key in state["owned"] if key not in best["owned"]]
+    return best
+
 HAPPY, SAD = 70, 35 # Average of the main pet's needs
 
 def feeling(state: dict) -> str:

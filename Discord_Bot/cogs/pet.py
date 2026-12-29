@@ -18,7 +18,7 @@ log = logging.getLogger("bot.pet")
 
 NAME_LENGTH = 24
 NO_PINGS = discord.AllowedMentions.none()
-NO_PET = "🥚 You don't have a pet here yet. Hatch one with `/pet`!"
+NO_PET = "🥚 You don't have a pet yet. Hatch one with `/pet`!"
 OLD_CARD = "🥚 This card is from an older version. Use `/pet` to hatch or see your pet, and `/adventure` for its team."
 
 # --- Rules ---
@@ -209,17 +209,17 @@ def tidy_name(text: str) -> str:
 class PetCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self._locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
-    def lock(self, guild_id: int, owner_id: int) -> asyncio.Lock:
+    def lock(self, owner_id: int) -> asyncio.Lock:
         """One per pet, so its card is redrawn in the order people clicked."""
-        lock = self._locks.get((guild_id, owner_id))
+        lock = self._locks.get(owner_id)
         if lock is None:
-            lock = self._locks[guild_id, owner_id] = asyncio.Lock()
+            lock = self._locks[owner_id] = asyncio.Lock()
         return lock
 
     async def press(self, interaction: discord.Interaction, action: str, owner_id: int | None):
-        if (interaction.guild_id, owner_id) not in self.bot.pet_owners:
+        if owner_id not in self.bot.pet_owners:
             raise ActionError(OLD_CARD)
         mine = interaction.user.id == owner_id
         if action == "den":
@@ -231,14 +231,14 @@ class PetCog(commands.Cog):
             return
         await interaction.response.defer()
         told = grew = None
-        async with self.lock(interaction.guild_id, owner_id):
+        async with self.lock(owner_id):
             now, user_id = int(time.time()), interaction.user.id
             if action in CARE:
                 def work(pet, wallet):
                     return *care(pet, wallet, user_id, action, now, mine), pet
-                told, grew, pet = await self.bot.db.async_visit_pet(interaction.guild_id, owner_id, work, user_id)
+                told, grew, pet = await self.bot.db.async_visit_pet(owner_id, work, user_id)
             else:
-                pet = await self.bot.db.async_get_pet(interaction.guild_id, owner_id)
+                pet = await self.bot.db.async_get_pet(owner_id)
                 catch_up(pet, now)
             view, picture = await draw(pet, owner_id)
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
@@ -251,7 +251,7 @@ class PetCog(commands.Cog):
         await interaction.followup.send(f"🎉 Thanks to {interaction.user.mention}, **{pet['name']}** grew up! It's a **{grew}** now.", allowed_mentions=NO_PINGS)
 
     async def post(self, interaction: discord.Interaction, owner_id: int):
-        pet = await self.bot.db.async_get_pet(interaction.guild_id, owner_id)
+        pet = await self.bot.db.async_get_pet(owner_id)
         catch_up(pet, int(time.time()))
         view, picture = await draw(pet, owner_id)
         await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
@@ -269,27 +269,28 @@ class PetCog(commands.Cog):
             await interaction.response.send_message(str(e), ephemeral=True)
             return
         await interaction.response.defer()
-        if not await self.bot.hatch_pet(interaction.guild_id, interaction.user.id, new_pet(name, int(time.time()), species if species in EGGS else None)):
+        if not await self.bot.hatch_pet(interaction.user.id, new_pet(name, int(time.time()), species if species in EGGS else None)):
             await interaction.followup.send("❌ You already have a pet. Use `/pet` to see it.", ephemeral=True)
             return
         await self.post(interaction, interaction.user.id)
 
     @app_commands.command(name="pet", description="Shows your own pet, or hatches it the first time. You can visit your friends' pets too.")
     @app_commands.describe(member="Whose pet to visit", rename="A new name for your pet")
-    @app_commands.allowed_installs(guilds=True, users=False)
-    @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
-    async def pet(self, interaction: discord.Interaction, member: discord.Member = None, rename: app_commands.Range[str, 1, NAME_LENGTH] = None):
-        guild_id, owner_id = interaction.guild_id, (member or interaction.user).id
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def pet(self, interaction: discord.Interaction, member: discord.User = None, rename: app_commands.Range[str, 1, NAME_LENGTH] = None):
+        owner_id = (member or interaction.user).id
         mine = owner_id == interaction.user.id
-        if (guild_id, owner_id) not in self.bot.pet_owners:
+        if owner_id not in self.bot.pet_owners:
             if mine:
                 await interaction.response.send_modal(HatchModal(self))
             else:
-                await interaction.response.send_message(f"🥚 {member.mention} doesn't have a pet here yet.", ephemeral=True, allowed_mentions=NO_PINGS)
+                await interaction.response.send_message(f"🥚 {member.mention} doesn't have a pet yet.", ephemeral=True, allowed_mentions=NO_PINGS)
             return
         if rename:
             try:
-                if not mine and not self.bot.is_allowed(interaction):
+                # The name shows in every server, so staff of one of them can't change it
+                if not mine and interaction.user.id != self.bot.dev_id:
                     raise ActionError("❌ You can only rename your own pet.")
                 name = self.allowed_name(interaction, rename)
             except ActionError as e:
@@ -297,7 +298,7 @@ class PetCog(commands.Cog):
                 return
         await interaction.response.defer()
         if rename:
-            await self.bot.db.async_visit_pet(guild_id, owner_id, lambda pet, wallet: pet.update(name=name))
+            await self.bot.db.async_visit_pet(owner_id, lambda pet, wallet: pet.update(name=name))
         await self.post(interaction, owner_id)
 
 async def setup(bot):

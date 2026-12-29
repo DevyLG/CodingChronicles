@@ -212,7 +212,7 @@ class SellView(SafeView):
 
     async def pick(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        view = SellView(self.cog, await self.cog.current(interaction.guild_id, interaction.user.id), [int(value) for value in self.menu.values])
+        view = SellView(self.cog, await self.cog.current(interaction.user.id), [int(value) for value in self.menu.values])
         await interaction.edit_original_response(**view.message())
 
     async def confirm(self, interaction: discord.Interaction):
@@ -227,7 +227,7 @@ class SellView(SafeView):
             note = f"💰 Sold for **{coins:,}** 🪙. You have {total:,} now."
         except ActionError as e:
             note = str(e)
-        await interaction.edit_original_response(**SellView(self.cog, await self.cog.current(interaction.guild_id, interaction.user.id)).message(note))
+        await interaction.edit_original_response(**SellView(self.cog, await self.cog.current(interaction.user.id)).message(note))
 
 class PetsView(SafeView):
     """All pets someone has: who goes along, who leads, and leveling them up."""
@@ -331,7 +331,7 @@ class PetsView(SafeView):
         return {"embed": embed, "view": self, "attachments": files}
 
     async def show(self, interaction: discord.Interaction, world: int, group: str, picked: str = None, note: str = ""):
-        state = await self.cog.current(interaction.guild_id, interaction.user.id)
+        state = await self.cog.current(interaction.user.id)
         await interaction.edit_original_response(**await PetsView(self.cog, state, world, group, picked).message(note))
 
     async def pick_place(self, interaction: discord.Interaction):
@@ -349,7 +349,7 @@ class PetsView(SafeView):
 class AdventureCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self._locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self.emoji_task: asyncio.Task | None = None
 
     async def cog_load(self):
@@ -366,8 +366,8 @@ class AdventureCog(commands.Cog):
         except Exception:
             log.exception("Could not prepare the pets' pictures; adventures use paw prints for the rest until the next restart")
 
-    async def current(self, guild_id: int, owner_id: int) -> dict:
-        state = await self.bot.db.async_get_pet(guild_id, owner_id)
+    async def current(self, owner_id: int) -> dict:
+        state = await self.bot.db.async_get_pet(owner_id)
         pets.catch_up(state, int(time.time()))
         return state
 
@@ -377,10 +377,10 @@ class AdventureCog(commands.Cog):
             pets.catch_up(state, int(time.time()))
             result = work(state, wallet)
             return result, rules.explore_further(state)
-        return await self.bot.db.async_visit_pet(interaction.guild_id, interaction.user.id, visit)
+        return await self.bot.db.async_visit_pet(interaction.user.id, visit)
 
     async def press(self, interaction: discord.Interaction, owner_id: int, action: str, arg: str):
-        if (interaction.guild_id, owner_id) not in self.bot.pet_owners:
+        if owner_id not in self.bot.pet_owners:
             raise ActionError(pets.OLD_CARD)
         if action != "look" and interaction.user.id != owner_id:
             raise ActionError("❌ This is someone else's team. Use `/adventure` for your own.")
@@ -389,14 +389,14 @@ class AdventureCog(commands.Cog):
             return
         if action in ("pets", "sell"):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            state = await self.current(interaction.guild_id, owner_id)
+            state = await self.current(owner_id)
             await interaction.edit_original_response(**(SellView(self, state).message() if action == "sell" else await PetsView(self, state).message()))
             return
         await interaction.response.defer()
-        lock = self._locks.setdefault((interaction.guild_id, owner_id), asyncio.Lock())
+        lock = self._locks.setdefault(owner_id, asyncio.Lock())
         async with lock:  # So the card is redrawn in the order people clicked
             told = await {"unload": self.unload, "world": self.go_to, "bag": self.bigger_bag, "eggs": self.hatch}[action](interaction, arg) if action != "look" else None
-            view, picture = await draw(await self.current(interaction.guild_id, owner_id), owner_id)
+            view, picture = await draw(await self.current(owner_id), owner_id)
             await interaction.edit_original_response(view=view, attachments=[picture], allowed_mentions=NO_PINGS)
         if told:
             await interaction.followup.send(told, ephemeral=True)
@@ -448,7 +448,7 @@ class AdventureCog(commands.Cog):
         return "\n".join(lines) + (f"\n🪙 You got {coins:,} coins for the new ones." if coins else "") + opened_text(opened)
 
     async def ask_to_advance(self, interaction: discord.Interaction):
-        state = await self.current(interaction.guild_id, interaction.user.id)
+        state = await self.current(interaction.user.id)
         if not rules.can_advance(state):
             raise ActionError("🔄 You can't rank up yet. Press Refresh to see what's missing.")
         rank = state["rank"] + 1
@@ -476,14 +476,14 @@ class AdventureCog(commands.Cog):
     async def open_adventure(self, interaction: discord.Interaction):
         """Posts the card as a new message."""
         await interaction.response.defer(thinking=True)
-        view, picture = await draw(await self.current(interaction.guild_id, interaction.user.id), interaction.user.id)
+        view, picture = await draw(await self.current(interaction.user.id), interaction.user.id)
         await interaction.followup.send(view=view, file=picture, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="adventure", description="Your team of pets collects materials and eggs in 10 worlds, even while you're away.")
-    @app_commands.allowed_installs(guilds=True, users=False)
-    @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def adventure(self, interaction: discord.Interaction):
-        if (interaction.guild_id, interaction.user.id) not in self.bot.pet_owners:
+        if interaction.user.id not in self.bot.pet_owners:
             await interaction.response.send_message(pets.NO_PET, ephemeral=True)
             return
         await self.open_adventure(interaction)
