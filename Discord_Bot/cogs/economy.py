@@ -4,7 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from cogs import pet as pets
-from cogs import pet_adventure
+from cogs import pet_adventure, pet_rewards
 from cogs.live import ActionError
 from cogs.logs import log_mod_action
 from cogs.utils import SafeView, check_is_allowed, is_self_assignable, respond, role_problem, truncate
@@ -25,6 +25,7 @@ NO_PINGS = discord.AllowedMentions.none()
 TREATS = {
     "feast": ("🍗", "Feast", 50, "Fills its food all the way"),
     "bash": ("🎊", "Pet party", 200, "Fills everything, plus 50 XP"),
+    "crate": ("📦", "Crate", pet_rewards.CRATE_PRICE, "Coins, materials and maybe more. One a day"),
 }
 HATS = {
     "party": ("🥳", "Party hat", 200, "Hat"),
@@ -54,6 +55,10 @@ def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str,
     """Buys a treat, or buys, puts on or takes off a hat or scene. Returns (what happened, the new stage if the pet grew)."""
     emoji, name, price, _ = GOODS[key]
     pets.catch_up(pet, now)
+    if key == "crate":
+        pets.spend(wallet, price)
+        pet_rewards.buy_crate(pet, now)
+        return "📦 You bought a crate. Open it under **Crates** in `/adventure`!", None
     if key in TREATS:
         if key == "feast" and pet["needs"]["food"] >= pets.FULL:
             raise ActionError(f"❌ {pet['name']} is full. Try again later.")
@@ -322,7 +327,7 @@ class EconomyCog(commands.Cog):
         told, grew, pet = await self.bot.db.async_visit_pet(user_id, work)
         if grew:
             await self.bot.get_cog("PetCog").announce_growth(interaction, pet, grew)
-        return f"{told}\n-# Press Refresh on its card to see it."
+        return told if key == "crate" else f"{told}\n-# Press Refresh on its card to see it."
 
     async def buy_role(self, interaction: discord.Interaction, role: discord.Role, price: int) -> str:
         # The role may have gained staff permissions or a new price since the shop was opened

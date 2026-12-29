@@ -51,10 +51,11 @@ LUCKY_EGG = 4           # After this many eggs in a row without someone new, the
 SPARE = 25              # Materials for an egg with a pet that has all its stars
 MOOD_SPEED = {"happy": 1.25, "okay": 1, "sad": 0.6}
 FIND_COINS, SET_COINS = 10, 100  # Times the world
+BOOSTS = {"loot": 2, "speed": 2, "luck": 2, "rally": 1.5}  # While they last. How to get them is in cogs/pet_rewards.py
 
 RANKS = ("Sleeper", *(f"Sequence {number}" for number in range(9, -1, -1)))
 # (team strength, different pets) for each time someone starts over. Tried out with a simulation
-ADVANCES = ((700, 15), (1_800, 32), (4_500, 50), (11_000, 68), (27_000, 86), (60_000, 105), (120_000, 125), (200_000, 145), (320_000, 167), (500_000, 200))
+ADVANCES = ((700, 15), (2_000, 34), (5_500, 54), (15_000, 76), (42_000, 100), (110_000, 125), (240_000, 150), (450_000, 175), (800_000, 200), (1_300_000, 230))
 RANK_SPEED = 0.20       # Everything is this much faster with each rank, and the backpack this much bigger, so it takes as long to fill
 RANK_COINS = 0.05       # And its owner earns this much more coins
 ADVANCE_COINS = 200     # Times the new rank
@@ -226,6 +227,20 @@ def combine(saves: list[dict]) -> dict:
         best["owned"] += [key for key in state["owned"] if key not in best["owned"]]
     return best
 
+def boost(state: dict, kind: str, at: float = None) -> float:
+    """How many times better something is because of a boost, at this moment or another one."""
+    return BOOSTS[kind] if state.get("boosts", {}).get(kind, 0) > (state["at"] if at is None else at) else 1
+
+def speed_boost(state: dict, at: float = None) -> float:
+    return boost(state, "speed", at) * boost(state, "rally", at)
+
+def count(state: dict, kind: str, amount: int = 1):
+    """Counts something for the quests that are about it."""
+    quests = state.get("quests") or {"daily": (), "weekly": None}
+    for quest in (*quests["daily"], quests["weekly"]):
+        if quest and quest[0] == kind:
+            quest[2] += amount
+
 HAPPY, SAD = 70, 35 # Average of the main pet's needs
 
 def feeling(state: dict) -> str:
@@ -266,7 +281,7 @@ def capacity(state: dict) -> int:
     return round((BAG + BAG_STEP * state["bag_level"]) * (1 + bonuses(state)["bag"]) * (1 + RANK_SPEED * state["rank"]))
 
 def rate(state: dict, extra: dict = None) -> float:
-    """Materials per hour. A team that is much stronger than its world needs is up to twice as fast."""
+    """Materials per hour, without boosts. A team that is much stronger than its world needs is up to twice as fast."""
     extra = extra or bonuses(state, state["trip"]["bag"] / capacity(state))
     ease = min(2, max(1, strength(state) / max(35, WORLDS[state["trip"]["world"] - 1].needs)) ** 0.5)
     return RATE * ease * (1 + extra["speed"]) * (1 + RANK_SPEED * state["rank"]) * MOOD_SPEED[feeling(state)]
@@ -277,7 +292,7 @@ def travel(state: dict, seconds: float) -> float:
     if trip["bag"] >= room:
         return seconds
     extra = bonuses(state, trip["bag"] / room)
-    speed = rate(state, extra) / 3600
+    speed = rate(state, extra) * speed_boost(state) / 3600
     spent = min(seconds, (room - trip["bag"]) / speed)
     trip["bag"] = min(room, trip["bag"] + speed * spent) if spent == seconds else room
     trip["egg"] += spent / 3600 / EGG_HOURS * (1 + extra["eggs"])
@@ -292,16 +307,22 @@ def add(counts: dict, world: int, amount: int):
 
 def seconds_left(state: dict) -> float:
     """About how long until the backpack is full."""
-    return max(0, capacity(state) - state["trip"]["bag"]) / rate(state) * 3600
+    missing, speed, at = max(0, capacity(state) - state["trip"]["bag"]), rate(state) / 3600, state["at"]
+    for end in sorted(state.get("boosts", {}).get(kind, 0) for kind in ("speed", "rally")):
+        if end > at and missing:
+            found = min(missing, (end - at) * speed * speed_boost(state, at))
+            at, missing = at + found / speed / speed_boost(state, at), missing - found
+    return at - state["at"] + missing / speed
 
 # --- What people do ---
 
 def unload(state: dict) -> tuple[int, int]:
     """Returns (how many materials, from which world)."""
     trip = state["trip"]
-    amount = int(trip["bag"] * (1 + bonuses(state, trip["bag"] / capacity(state))["loot"]))
+    amount = int(trip["bag"] * (1 + bonuses(state, trip["bag"] / capacity(state))["loot"]) * boost(state, "loot"))
     if amount:
         add(state["materials"], trip["world"], amount)
+        count(state, "unload", amount)
         trip["bag"] = 0
     return amount, trip["world"]
 
@@ -326,10 +347,11 @@ def hatch(state: dict, world: int) -> tuple[str, str]:
     eggs[name] -= 1
     if not eggs[name]:
         del eggs[name]
+    count(state, "hatch")
     inside = [key for group in GROUPS for key in SETS[group, world]]
     missing = [key for key in inside if key not in state["pets"]]
     pool = missing if missing and state["dry"].get(name, 0) >= LUCKY_EGG else inside
-    luck = 1 + bonuses(state)["luck"]
+    luck = (1 + bonuses(state)["luck"]) * boost(state, "luck")
     chances = [RARITY[CREATURES[key].rarity][0] * (1 if CREATURES[key].rarity == "common" else luck) for key in pool]
     key = random.choices(pool, chances)[0]
     state["dry"][name] = 0 if key in missing else state["dry"].get(name, 0) + 1
@@ -362,6 +384,7 @@ def level_up(state: dict, key: str, levels: int = 1) -> int:
         raise ActionError(f"❌ That takes {cost:,} {world.emoji} {world.material} and you have {have:,}. They come from {world.name}.")
     state["materials"][str(home(key))] = have - cost
     state["pets"][key][0] += levels
+    count(state, "level", levels)
     return state["pets"][key][0]
 
 def join(state: dict, key: str):

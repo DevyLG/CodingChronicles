@@ -7,7 +7,7 @@ import weakref
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs import pet_adventure
+from cogs import pet_adventure, pet_rewards
 from cogs.filter import find_blocked_words
 from cogs.live import ActionError
 from cogs.pet_art import pet_picture
@@ -25,7 +25,7 @@ OLD_CARD = "🥚 This card is from an older version. Use `/pet` to hatch or see 
 # A pet is a dict that is saved as JSON:
 # name, species (a key of CREATURES), born (Unix time), xp, needs: {need: 0 to 100}, at (Unix time the needs were last counted),
 # hat (or None), scene, owned: [hats and scenes that were bought], played: {user ID: when they last played},
-# helpers: {user ID: XP they gave it}, and everything about adventures (cogs/pet_adventure.py).
+# helpers: {user ID: XP they gave it}, and everything about adventures (cogs/pet_adventure.py) and rewards (cogs/pet_rewards.py).
 # The user IDs are text, because JSON has no number keys. All of this is about the main pet, which leads the team.
 
 # need -> (emoji, hours from full to empty, color of its bar)
@@ -57,10 +57,13 @@ def catch_up(pet: dict, now: int):
 
     A pet gets sad, but it never dies or runs away.
     """
+    pet_rewards.fill_in(pet)
     left = max(0, now - pet["at"])
     while left > 0:
         # Hour by hour, because the team slows down as the main pet gets less happy
         step = left if mood(pet) == "sad" else min(left, 3600)
+        # And no further than the end of a boost
+        step = min([step, *(end - pet["at"] for end in pet["boosts"].values() if end > pet["at"])])
         slower = 1 + pet_adventure.bonuses(pet)["care"]
         step = min(step, max(1, pet_adventure.travel(pet, step)))
         for need, (_, lasts, _) in NEEDS.items():
@@ -68,6 +71,7 @@ def catch_up(pet: dict, now: int):
         left -= step
         pet["at"] += step
     pet["at"] = max(now, int(pet["at"]))
+    pet_rewards.new_quests(pet, now)
 
 mood = pet_adventure.feeling
 
@@ -108,6 +112,8 @@ def care(pet: dict, wallet: dict, user_id: int, action: str, now: int, mine: boo
         raise ActionError(f"❌ {pet['name']} {'is full' if action == 'feed' else 'is already squeaky clean'}. Try again later.")
     spend(wallet, price)
     grew = add_xp(pet, user_id, raise_need(pet, need, points))
+    if mine:
+        pet_adventure.count(pet, "care")
     told = f"You {story.format(name='**' + pet['name'] + '**')}"
     if action == "play":
         pet["played"][str(user_id)] = now
@@ -235,7 +241,8 @@ class PetCog(commands.Cog):
             now, user_id = int(time.time()), interaction.user.id
             if action in CARE:
                 def work(pet, wallet):
-                    return *care(pet, wallet, user_id, action, now, mine), pet
+                    told, grew = care(pet, wallet, user_id, action, now, mine)
+                    return told + (pet_rewards.settle(pet, wallet) if mine else ""), grew, pet
                 told, grew, pet = await self.bot.db.async_visit_pet(owner_id, work, user_id)
             else:
                 pet = await self.bot.db.async_get_pet(owner_id)

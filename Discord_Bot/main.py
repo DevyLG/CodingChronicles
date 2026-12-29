@@ -19,7 +19,7 @@ log = logging.getLogger("bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Shared code in the cogs folder that isn't a feature by itself
-NOT_FEATURES = {'utils.py', 'logs.py', 'live.py', 'players.py', 'pet_art.py', 'pet_adventure.py', 'pet_creatures.py'}
+NOT_FEATURES = {'utils.py', 'logs.py', 'live.py', 'players.py', 'pet_art.py', 'pet_adventure.py', 'pet_creatures.py', 'pet_rewards.py'}
 COGS_DIR = os.path.join(BASE_DIR, "cogs")
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))

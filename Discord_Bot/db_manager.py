@@ -735,21 +735,30 @@ class DatabaseManager:
 
         The wallet is the visitor's, or the owner's if there is none. It has coins, daily_at and streak.
         """
-        user_id = visitor_id or owner_id
-
-        def visit(conn):
-            row = conn.execute("SELECT state_json FROM global_pets WHERE user_id = ?", (owner_id,)).fetchone()
-            if row is None:
+        def visit(found, wallet):
+            if owner_id not in found:
                 raise LookupError(f"{owner_id} has no pet")
-            pet = json.loads(row[0])
-            saved = conn.execute("SELECT coins, daily_at, streak FROM global_wallets WHERE user_id = ?", (user_id,)).fetchone()
-            wallet = dict(zip(("coins", "daily_at", "streak"), saved or (0, 0, 0)))
-            result = work(pet, wallet)
-            conn.execute("UPDATE global_pets SET state_json = ? WHERE user_id = ?", (json.dumps(pet), owner_id))
-            conn.execute(
-                "INSERT OR REPLACE INTO global_wallets (user_id, coins, daily_at, streak) VALUES (?, ?, ?, ?)",
-                (user_id, wallet["coins"], wallet["daily_at"], wallet["streak"])
-            )
+            return work(found[owner_id], wallet)
+        return await self.async_visit_pets([owner_id], visit, visitor_id or owner_id)
+
+    async def async_visit_pets(self, owner_ids: list[int] | None, work, payer_id: int = None):
+        """Like async_visit_pet, for work({owner: pet}, the payer's wallet or None). Without owners it's everybody's pets."""
+        def visit(conn):
+            if owner_ids is None:
+                rows = conn.execute("SELECT user_id, state_json FROM global_pets").fetchall()
+            else:
+                rows = [row for owner_id in owner_ids for row in conn.execute("SELECT user_id, state_json FROM global_pets WHERE user_id = ?", (owner_id,))]
+            found, wallet = {owner_id: json.loads(state) for owner_id, state in rows}, None
+            if payer_id:
+                saved = conn.execute("SELECT coins, daily_at, streak FROM global_wallets WHERE user_id = ?", (payer_id,)).fetchone()
+                wallet = dict(zip(("coins", "daily_at", "streak"), saved or (0, 0, 0)))
+            result = work(found, wallet)
+            conn.executemany("UPDATE global_pets SET state_json = ? WHERE user_id = ?", [(json.dumps(pet), owner_id) for owner_id, pet in found.items()])
+            if payer_id:
+                conn.execute(
+                    "INSERT OR REPLACE INTO global_wallets (user_id, coins, daily_at, streak) VALUES (?, ?, ?, ?)",
+                    (payer_id, wallet["coins"], wallet["daily_at"], wallet["streak"])
+                )
             return result
         return await self._transact(visit)
 
