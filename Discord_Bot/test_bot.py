@@ -2059,10 +2059,10 @@ def test_playing_is_free_and_pays_once_every_two_hours():
     pet.care(p, w, 99, "play", NOW + 60)
     pet.care(p, w, USER, "play", NOW + pet.PLAY_WAIT)
 
-def test_a_pet_grows_and_a_happy_one_raises_what_people_earn():
+def test_care_makes_friends_and_a_happy_pet_raises_what_people_earn():
     p = make_pet(xp=140, needs={"food": 50, "fun": 75, "clean": 75})
     assert pet.with_bonus(p, 100) == 100
-    assert pet.care(p, purse(100), USER, "feed", NOW)[1] == "Kid"
+    assert pet.care(p, purse(100), USER, "feed", NOW)[1] == "Friend"
     assert pet.with_bonus(p, 100) == 125
 
 def test_daily_coins_grow_with_a_streak_and_a_missed_day_ends_it():
@@ -2084,12 +2084,12 @@ def test_hats_are_bought_once_and_can_be_switched():
 
 def test_everything_in_the_shop_can_be_drawn():
     assert set(economy.HATS) == set(pet_art.HATS) and set(economy.SCENES) == set(pet_art.SCENES) == set(pet_art.SHADOWS)
-    assert len(pet.STAGES) == len(pet_art.SIZES)
+    assert len(pet_adventure.STAGES) == len(pet_art.SIZES) == pet_art.MYTHIC + 1
     assert len(economy.GOODS) <= 25
     assert {key for key, goods in economy.GOODS.items() if goods[2] is None} == set(pet_adventure.REWARDS.values())
     for number, (species, creature) in enumerate(list(pet_creatures.CREATURES.items())[::5]):
         hat = [None, *pet_art.HATS][number % 10]
-        picture = pet_art.pet_picture(species, creature.colors[-1], number % 5, pet_art.MOODS[number % 3], hat, list(pet_art.SCENES)[number % 8])
+        picture = pet_art.pet_picture(species, creature.colors[-1], number % 6, pet_art.MOODS[number % 3], hat, list(pet_art.SCENES)[number % 8])
         assert picture.startswith(b"GIF89a") and picture.endswith(b"\x3b")
 
 def test_everybody_hatches_their_own_pet_and_earns_nothing_before(tmp_path):
@@ -2192,11 +2192,11 @@ def test_raising_a_pet_from_its_card(tmp_path):
         assert screen.picture is not before and screen.picture.filename == "pet.gif"
         assert "Friends can visit" in screen.text()
 
-        def almost_grown(p, w):
+        def almost_friends(p, w):
             p["xp"] = 145
-        await screen.bot.db.async_visit_pet(friend.id, almost_grown)
+        await screen.bot.db.async_visit_pet(friend.id, almost_friends)
         await screen.press("wash", friend)
-        assert "grew up! It's a **Kid**" in screen.public[-1]
+        assert "friendship grew: **Friend**" in screen.public[-1]
     with_pet(tmp_path, play)
 
 def test_only_the_owner_and_the_developer_can_rename_a_pet(tmp_path):
@@ -2393,7 +2393,7 @@ def test_every_legendary_pet_has_a_power_nobody_else_has():
     ("mixed", {"team": ["bone_rat", "shrine_cat"]}, {"team": ["bone_rat"]}), ("pure", {"team": ["seer_hound"]}, {"team": ["bone_rat"]}),
     ("commons", {"team": ["bone_rat", "seer_hound"]}, {"team": ["bone_rat"]}), ("legends", {"team": ["glass_moth"]}, {"team": ["bone_rat"]}),
     ("only", {"team": ["bone_rat"]}, {"team": ["glass_moth"]}), ("solo", {}, {"team": ["bone_rat"]}), ("weekend", {"at": 1_800_100_000}, {"at": 1_800_400_000}),
-    ("dressed", {"hat": "bow"}, {}), ("trained", {"level": 10}, {"level": 9}), ("starred", {"stars": 3}, {"stars": 2}), ("lead", {}, {"main": "bone_rat"}),
+    ("dressed", {"hat": "bow"}, {}), ("trained", {"level": 30}, {"level": 29}), ("starred", {"stars": 3}, {"stars": 2}), ("lead", {}, {"main": "bone_rat"}),
     ("follow", {"main": "bone_rat"}, {}), ("collector", {"many": True}, {}), ("happy", {}, {"needs": {"food": 0, "fun": 0, "clean": 0}}), ("away", {"world": 1}, {"world": 2})
 ])
 def test_special_powers_work_only_under_their_condition(test, yes, no):
@@ -2448,12 +2448,39 @@ def test_eggs_bring_someone_new_after_bad_luck_and_repeats_give_stars(monkeypatc
 def test_levels_cost_materials_from_the_pets_home_world():
     p = make_pet(pets=owns("alley_cat", "bone_rat", "dusk_raven"), materials={"1": 100})
     before = pet_adventure.fight(p, "bone_rat")
-    assert pet_adventure.level_up(p, "bone_rat") == 2 and p["materials"]["1"] == 85 and pet_adventure.fight(p, "bone_rat") > before
+    assert pet_adventure.level_up(p, "bone_rat") == 2 and p["materials"]["1"] == 95 and pet_adventure.fight(p, "bone_rat") > before
     with pytest.raises(pet_adventure.ActionError, match="Mushroom Hollow"):
         pet_adventure.level_up(p, "dusk_raven")
-    p["materials"], p["pets"]["bone_rat"][0] = {"1": 10 ** 9}, 48
+    p["materials"], p["pets"]["bone_rat"][0] = {"1": 10 ** 9}, 98
     with pytest.raises(pet_adventure.ActionError, match="highest"):
         pet_adventure.level_up(p, "bone_rat", 5)
+
+def test_pets_grow_up_with_their_levels_and_stay_that_way_after_starting_over():
+    p = make_pet(needs=dict(HAPPY_NEEDS), pets=owns("alley_cat"), materials={"1": 10 ** 9})
+    looks, before = [], (0, 0)
+    for name, level in pet_adventure.STAGES:
+        while p["pets"]["alley_cat"][0] < level:
+            pet_adventure.level_up(p, "alley_cat")
+        grown = pet_adventure.stage(p, "alley_cat")
+        now = pet_adventure.fight(p, "alley_cat"), pet_adventure.power_amount(p, "alley_cat")
+        assert pet_adventure.STAGES[grown][0] == name and now[0] > before[0] and now[1] > before[1]
+        looks.append(pet_art.pet_picture("alley_cat", "sky", grown, "happy", None, "meadow"))
+        before = now
+    assert len(set(looks)) == len(pet_adventure.STAGES) and level == pet_adventure.MAX_LEVEL
+    p["pets"]["alley_cat"][0] = 45
+    assert "It grew up! Alley Cat is an Adult now" in adventure.PetsView.level(Obj(picked="alley_cat"), p, 5)
+    assert "grew up" not in adventure.PetsView.level(Obj(picked="alley_cat"), p, 5)
+    p["pets"]["alley_cat"][0] = 100
+    p["pets"] |= owns(*list(pet_creatures.CREATURES)[:pet_adventure.ADVANCES[0][1]]) | {"alley_cat": p["pets"]["alley_cat"]}
+    pet_adventure.advance(p)
+    assert p["pets"]["alley_cat"][0] == 1 and pet_adventure.stage(p, "alley_cat") == 5 and list(p["grown"]) == ["alley_cat"]
+
+def test_pets_from_before_there_were_100_levels_get_theirs_once():
+    p = make_pet(pets=owns("alley_cat", "bone_rat") | {"time_worm": [15, 2, "bone"], "the_fool": [50, 0, "grape"]})
+    del p["scale"], p["grown"]
+    for _ in range(2):
+        pet.catch_up(p, NOW + 60)
+        assert [level for level, *_ in p["pets"].values()] == [1, 1, 43, 100] and p["pets"]["time_worm"][1] == 2
 
 def test_teams_have_a_size_and_the_main_pet_always_goes_along():
     p = make_pet(pets=owns("alley_cat", "bone_rat", "dusk_raven", "seer_hound"))
@@ -2472,7 +2499,7 @@ def test_teams_have_a_size_and_the_main_pet_always_goes_along():
 
 def test_starting_over_keeps_the_pets_and_makes_everything_faster():
     needed, count = pet_adventure.ADVANCES[0]
-    p = make_pet(pets=owns(*list(pet_creatures.CREATURES)[:count - 1], level=25), bag_level=3, open=4, materials={"1": 5}, needs=dict(HAPPY_NEEDS))
+    p = make_pet(pets=owns(*list(pet_creatures.CREATURES)[:count - 1], level=75), bag_level=3, open=4, materials={"1": 5}, needs=dict(HAPPY_NEEDS))
     pet_adventure.strongest_team(p)
     assert pet_adventure.strength(p) >= needed
     with pytest.raises(pet_adventure.ActionError, match="different pets"):
@@ -2537,7 +2564,7 @@ def test_going_on_adventures_from_the_card(tmp_path, monkeypatch):
 def test_a_strong_team_opens_worlds_and_ranks_up_once(tmp_path):
     async def play(screen, owner, friend):
         everyone = [key for keys in pet_creatures.SETS.values() for key in keys]
-        await screen.set(pets=owns("alley_cat", *everyone[:20], level=25), needs=dict(HAPPY_NEEDS), trip={"world": 1, "bag": 50, "egg": 0})
+        await screen.set(pets=owns("alley_cat", *everyone[:20], level=75), needs=dict(HAPPY_NEEDS), trip={"world": 1, "bag": 50, "egg": 0})
         await screen.use("adventure", friend)
         await screen.press("pets", friend)
         assert "is open now" in await screen.click(friend, "Pick my strongest")
@@ -2572,7 +2599,7 @@ def test_the_fullest_adventure_fits_on_its_screens(monkeypatch):
     monkeypatch.setattr(adventure, "creature_emojis", {key: discord.PartialEmoji(name=f"den1_{key}", id=10 ** 18) for key in pet_creatures.CREATURES})
     monkeypatch.setattr(polls, "bar_emojis", {name[:-4]: f"<:{name[:-4]}:{10 ** 18}>" for name in os.listdir(polls.BAR_FOLDER)})
     everyone = [key for keys in pet_creatures.SETS.values() for key in keys]
-    full = make_pet(name="W" * 24, rank=9, open=10, bag_level=20, pets=owns("alley_cat", *everyone, level=44), needs=dict(HAPPY_NEEDS), materials={str(n): 10 ** 6 for n in range(1, 11)},
+    full = make_pet(name="W" * 24, rank=9, open=10, bag_level=20, pets=owns("alley_cat", *everyone, level=99), needs=dict(HAPPY_NEEDS), materials={str(n): 10 ** 6 for n in range(1, 11)},
                     eggs={str(n): 99 for n in range(1, 11)}, species="lord_of_shadows", team=["nine_tailed_kitsune", "blindfold_snow_leopard", "thunderclap_squirrel", "attendant_of_mysteries"])
     for entry in full["pets"].values():
         entry[1] = 5
@@ -2775,7 +2802,7 @@ def test_a_boss_comes_every_friday_evening_and_stays_until_sunday_evening():
     assert len(names) > 6 and {pet_creatures.CREATURES[name].rarity for name in names} == {"legendary"}
 
 def test_a_strong_team_helps_more_but_does_not_win_alone():
-    weak, strong = make_pet(), make_pet(pets=owns("alley_cat", level=50), rank=9)
+    weak, strong = make_pet(), make_pet(pets=owns("alley_cat", level=100), rank=9)
     assert 2 < pet_boss.power(strong) / pet_boss.power(weak) < 5
     gone = make_pet(at=NOW - 30 * 86400)
     assert pet_boss.health([weak, weak, gone], NOW) == round(16 * pet_boss.power(weak)) and pet_boss.health([], NOW) == 800
@@ -2967,8 +2994,8 @@ def test_boss_pictures_are_gifs():
 
 def test_team_pictures_of_every_world_are_gifs():
     for world in range(1, 11):
-        team = [(key, pet_creatures.CREATURES[key].colors[0]) for key in list(pet_creatures.CREATURES)[world::60]][:1 + world % 5]
-        picture = pet_art.team_picture(world, tuple(team), world % 5, pet_art.MOODS[world % 3], "crown" if world % 2 else None)
+        team = [(key, pet_creatures.CREATURES[key].colors[0], (world + place) % 6) for place, key in enumerate(list(pet_creatures.CREATURES)[world::60])][:1 + world % 5]
+        picture = pet_art.team_picture(world, tuple(team), pet_art.MOODS[world % 3], "crown" if world % 2 else None)
         assert picture.startswith(b"GIF89a") and picture.endswith(b"\x3b") and picture[6:10] == (640).to_bytes(2, "little") + (216).to_bytes(2, "little")
 
 def test_creature_pictures_are_uploaded_only_once(monkeypatch):

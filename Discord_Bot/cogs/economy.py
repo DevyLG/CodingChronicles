@@ -24,7 +24,7 @@ NO_PINGS = discord.AllowedMentions.none()
 # key -> (emoji, name, price, what it does)
 TREATS = {
     "feast": ("🍗", "Feast", 50, "Fills its food all the way"),
-    "bash": ("🎊", "Pet party", 200, "Fills everything, plus 50 XP"),
+    "bash": ("🎊", "Pet party", 200, "Fills everything, plus 50 friendship"),
     "crate": ("📦", "Crate", pet_rewards.CRATE_PRICE, "Coins, materials and maybe more. One a day"),
 }
 HATS = {
@@ -52,7 +52,7 @@ GOODS = TREATS | HATS | SCENES
 EARNED_AT = {key: pet_adventure.RANKS[rank] for rank, key in pet_adventure.REWARDS.items()}
 
 def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str, str | None]:
-    """Buys a treat, or buys, puts on or takes off a hat or scene. Returns (what happened, the new stage if the pet grew)."""
+    """Buys a treat, or buys, puts on or takes off a hat or scene. Returns (what happened, the new friendship if it grew)."""
     emoji, name, price, _ = GOODS[key]
     pets.catch_up(pet, now)
     if key == "crate":
@@ -321,7 +321,7 @@ class EconomyCog(commands.Cog):
             return *buy(pet, wallet, user_id, key, int(time.time())), pet
         told, grew, pet = await self.bot.db.async_visit_pet(user_id, work)
         if grew:
-            await self.bot.get_cog("PetCog").announce_growth(interaction, pet, grew)
+            await self.bot.get_cog("PetCog").announce_friendship(interaction, pet, grew)
         return told if key == "crate" else f"{told}\n-# Press Refresh on its card to see it."
 
     async def buy_role(self, interaction: discord.Interaction, role: discord.Role, price: int) -> str:

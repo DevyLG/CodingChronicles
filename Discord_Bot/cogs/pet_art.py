@@ -34,7 +34,8 @@ GLOW = {
 }
 MOODS = ("happy", "okay", "sad")
 # How big each stage is: (half the head's width, half its height, half the body's width, half its height)
-SIZES = ((8, 7, 5, 4), (10, 8, 7, 6), (11, 9, 9, 8), (13, 10, 11, 9), (13, 10, 12, 9))
+SIZES = ((8, 7, 5, 4), (10, 8, 7, 6), (11, 9, 9, 8), (13, 10, 11, 9), (13, 10, 12, 9), (13, 10, 12, 9))
+CHAMPION, MYTHIC = 4, 5  # The stages that glow
 
 class Grid:
     """A picture in the making: {(x, y): color}."""
@@ -1234,18 +1235,41 @@ def draw_pet(species: str, color: str, stage: int, mood: str, hat: str | None, b
         body.add(worn)
     return body.pet
 
+def with_aura(pet: Grid, stage: int, bob: int) -> Grid:
+    """What the last stages have around them: a champion glows in blue, and a mythic pet burns in gold."""
+    if stage < CHAMPION:
+        return pet
+    aura, spots = Grid(), pet.cells
+    inner, outer = (0xFFF6B8, 0xFFC23D) if stage == MYTHIC else (WHITE, 0x6FD3FF)
+    for ring, shade in ((2, outer), (1, inner)):
+        for x, y in spots:
+            for dx in range(-ring, ring + 1):
+                for dy in range(abs(dx) - ring, ring - abs(dx) + 1):
+                    if y + dy <= GROUND + 1:
+                        aura.cells[x + dx, y + dy] = shade
+    if stage == MYTHIC:  # Flames that rise from its outline
+        tops = {}
+        for x, y in aura.cells:
+            tops[x] = min(y, tops.get(x, y))
+        for x, y in tops.items():
+            tall = (0, 2, 5, 3, 1, 4, 7, 3)[(x + bob * 3) % 8]
+            for step in range(1, tall + 1):
+                aura.cells.setdefault((x, y - step), 0xFF8A2B if step > tall / 2 else 0xFFC23D)
+    left, right, top = min(x for x, _ in spots), max(x for x, _ in spots), min(y for _, y in spots)
+    for number, (x, y) in enumerate(((left - 6, top + 14), (right + 6, top + 10), (left - 4, top + 2), (right + 4, top), (left - 7, top + 26), (right + 7, top + 24))):
+        if number % 2 == bob:
+            aura.box(x - 1, y, x + 1, y, outer)
+            aura.box(x, y - 1, x, y + 1, outer)
+            aura.dot(x, y, WHITE)
+    aura.cells |= spots
+    return aura
+
 def draw_frame(species, color, stage, mood, hat, scene, bob, blink) -> list[list[int]]:
     picture = Grid()
     SCENES[scene](picture)
-    if stage == len(SIZES) - 1:  # The last stage glows
-        for angle, (x, y) in enumerate(((14, 27), (66, 24), (21, 13), (59, 9), (12, 41), (69, 39))):
-            if angle % 2 == bob:
-                picture.box(x - 1, y, x + 1, y, 0xFFE066)
-                picture.box(x, y - 1, x, y + 1, 0xFFE066)
-                picture.dot(x, y, WHITE)
     shadow = SIZES[stage][2] + 5
     picture.oval(CENTER, GROUND + 2, shadow, 1, SHADOWS[scene])
-    picture.cells.update(draw_pet(species, color, stage, mood, hat, bob, blink).cells)
+    picture.cells.update(with_aura(draw_pet(species, color, stage, mood, hat, bob, blink), stage, bob).cells)
     return [[picture.cells.get((x, y), OUTLINE) for x in range(WIDTH)] for y in range(HEIGHT)]
 
 # --- Writing the GIF ---
@@ -1456,8 +1480,8 @@ def dreams(grid: Grid):
 BACKDROPS = (harbor, mushrooms, dunes, library, caldera, cathedral, festival, shattered, tower, dreams)
 
 @functools.lru_cache(maxsize=64)
-def team_picture(world: int, team: tuple[tuple[str, str], ...], stage: int, mood: str, hat: str | None) -> bytes:
-    """The team walking through a world, as an animated GIF. team: (species, color), with the main pet first."""
+def team_picture(world: int, team: tuple[tuple[str, str, int], ...], mood: str, hat: str | None) -> bytes:
+    """The team walking through a world, as an animated GIF. team: (species, color, stage), with the main pet first."""
     count = len(team)
     # The main pet walks in front, in the middle
     places = sorted(range(count), key=lambda place: abs(place - (count - 1) / 2))
@@ -1466,10 +1490,11 @@ def team_picture(world: int, team: tuple[tuple[str, str], ...], stage: int, mood
         picture = Grid()
         BACKDROPS[world - 1](picture)
         for number in reversed(range(count)):
-            species, color = team[number]
+            species, color, stage = team[number]
             middle = round(WIDE * (places[number] + 0.5) / count)
-            size = min(2, stage) if number == 0 else 1
+            size = min(2 if number == 0 else 1, stage)  # There is no room for the biggest ones
             pet = draw_pet(species, color, size, mood if number == 0 else "happy", hat if number == 0 else None, (beat + number) % 2, False)
+            pet = with_aura(pet, stage, beat)
             drop = 3 if number == 0 else 0
             picture.oval(middle, GROUND + 1 + drop, SIZES[size][2] + 4, 1, OUTLINE)
             for (x, y), shade in pet.cells.items():

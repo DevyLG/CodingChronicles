@@ -3,7 +3,8 @@
 An adventure is a part of the pet's saved state (see cogs/pet.py), these keys of the same dict:
 pets: {creature: [level, stars, color]} of everyone who lives with the owner, team: [who goes along with the main pet],
 trip: {world, bag (materials collected so far), egg (0 to 1, how close the next egg is)}, open: the highest world, bag_level,
-materials: {world: how many}, eggs: {world: how many}, dry: {world: eggs in a row without a new pet}, rank.
+materials: {world: how many}, eggs: {world: how many}, dry: {world: eggs in a row without a new pet}, rank,
+grown: {creature: the stage it had when its owner last started over}, scale: how many levels there were when this was saved.
 Worlds are text in these dicts, because JSON has no number keys.
 """
 import math
@@ -38,10 +39,13 @@ WORLDS = (
 
 # rarity -> (chance compared to the others, how strong it is, its power, how it is shown)
 RARITY = {"common": (10, 1, 0.10, "⚪"), "rare": (5, 1.5, 0.20, "🔵"), "legendary": (2.5, 2.5, 0.35, "🟡")}
-STRENGTH, TIER_STRENGTH, LEVEL_STRENGTH, STAR_STRENGTH = 10, 1.6, 1.12, 0.10
+STRENGTH, TIER_STRENGTH, LEVEL_STRENGTH, STAR_STRENGTH = 10, 1.6, 1.045, 0.10
 LEAD = 1.5              # The main pet counts for this much more
-MAX_LEVEL, MAX_STARS = 50, 5
-LEVEL_COST, LEVEL_GROWTH = 15, 1.2
+MAX_LEVEL, MAX_STARS = 100, 5
+LEVEL_COST, LEVEL_GROWTH = 4.5, 1.074
+# A pet grows up at these levels. Each stage looks better, and makes its strength and power this much bigger
+STAGES = (("Baby", 1), ("Kid", 10), ("Teen", 25), ("Adult", 50), ("Champion", 75), ("Mythic", 100))
+STAGE_BONUS = 0.06
 TEAM_SIZES = {0: 3, 2: 4, 5: 5}  # rank -> how many can go, with the main pet
 RATE = 60               # Materials per hour
 BAG, BAG_STEP = 360, 120
@@ -55,7 +59,7 @@ BOOSTS = {"loot": 2, "speed": 2, "luck": 2, "rally": 1.5}  # While they last. Ho
 
 RANKS = ("Sleeper", *(f"Sequence {number}" for number in range(9, -1, -1)))
 # (team strength, different pets) for each time someone starts over. Tried out with a simulation
-ADVANCES = ((700, 15), (2_000, 34), (5_500, 54), (15_000, 76), (42_000, 100), (110_000, 125), (240_000, 150), (450_000, 175), (800_000, 200), (1_300_000, 230))
+ADVANCES = ((800, 16), (2_500, 36), (7_500, 58), (21_000, 82), (60_000, 108), (150_000, 135), (330_000, 160), (650_000, 185), (1_100_000, 210), (1_700_000, 240))
 RANK_SPEED = 0.20       # Everything is this much faster with each rank, and the backpack this much bigger, so it takes as long to fill
 RANK_COINS = 0.05       # And its owner earns this much more coins
 ADVANCE_COINS = 200     # Times the new rank
@@ -99,7 +103,7 @@ TESTS = {
     "solo": ("when it goes alone", lambda s, me, team, full: len(team) == 1),
     "weekend": ("on weekends", lambda s, me, team, full: time.localtime(s["at"]).tm_wday >= 5),
     "dressed": ("while your main pet wears a hat", lambda s, me, team, full: s["hat"] is not None),
-    "trained": ("from level 10", lambda s, me, team, full: s["pets"][me][0] >= 10),
+    "trained": ("from level 30", lambda s, me, team, full: s["pets"][me][0] >= 30),
     "starred": ("with 3 or more stars", lambda s, me, team, full: s["pets"][me][1] >= 3),
     "collector": ("once you have 100 pets", lambda s, me, team, full: len(s["pets"]) >= 100),
     "lead": ("as your main pet", lambda s, me, team, full: team[0] == me),
@@ -198,8 +202,15 @@ def deal_powers() -> dict[str, str]:
 
 POWER_OF = deal_powers()
 
-def power_amount(key: str, stars: int = 0) -> float:
-    return RARITY[CREATURES[key].rarity][2] * (1 + STAR_STRENGTH * stars)
+def power_amount(state: dict, key: str) -> float:
+    """How much its power gives, or would give if it is somebody new."""
+    stars = state["pets"].get(key, (1, 0))[1]
+    return RARITY[CREATURES[key].rarity][2] * (1 + STAR_STRENGTH * stars) * (1 + STAGE_BONUS * stage(state, key))
+
+def stage(state: dict, key: str) -> int:
+    """A place in STAGES. Starting over takes the levels, but nobody gets younger."""
+    level = state["pets"].get(key, (1,))[0]
+    return max(state.get("grown", {}).get(key, 0), max(index for index, (_, needed) in enumerate(STAGES) if level >= needed))
 
 def home(key: str) -> int:
     """The world whose materials it needs. The four starters live in the first one."""
@@ -210,8 +221,16 @@ def home(key: str) -> int:
 def new_adventure(species: str) -> dict:
     return {
         "pets": {species: [1, 0, random.choice(CREATURES[species].colors)]}, "team": [], "trip": {"world": 1, "bag": 0, "egg": 0}, "open": 1,
-        "bag_level": 0, "materials": {}, "eggs": {}, "dry": {}, "rank": 0
+        "bag_level": 0, "materials": {}, "eggs": {}, "dry": {}, "rank": 0, "grown": {}, "scale": MAX_LEVEL
     }
+
+def rescale(state: dict):
+    """Pets had 50 levels before, and one of those is worth three now."""
+    if state.get("scale") != MAX_LEVEL:
+        state["scale"] = MAX_LEVEL
+        state.setdefault("grown", {})
+        for pet in state["pets"].values():
+            pet[0] = min(MAX_LEVEL, 1 + 3 * (pet[0] - 1))
 
 def combine(saves: list[dict]) -> dict:
     """One save out of the ones someone had in different servers. The furthest one leads, and nothing the others found is lost."""
@@ -262,7 +281,7 @@ def bonuses(state: dict, full: float = 0) -> dict[str, float]:
     team = whole_team(state)
     total = dict.fromkeys(POWERS, 0.0)
     for key in team:
-        total[POWER_OF[key]] += power_amount(key, state["pets"][key][1])
+        total[POWER_OF[key]] += power_amount(state, key)
         special = SPECIALS.get(key)
         if special and TESTS[special.test][1](state, key, team, full):
             total[special.power] += special.amount
@@ -272,7 +291,7 @@ def bonuses(state: dict, full: float = 0) -> dict[str, float]:
 def fight(state: dict, key: str) -> float:
     """How strong one pet is by itself."""
     creature, (level, stars, _) = CREATURES[key], state["pets"][key]
-    return STRENGTH * TIER_STRENGTH ** (home(key) - 1) * RARITY[creature.rarity][1] * LEVEL_STRENGTH ** (level - 1) * (1 + STAR_STRENGTH * stars)
+    return STRENGTH * TIER_STRENGTH ** (home(key) - 1) * RARITY[creature.rarity][1] * LEVEL_STRENGTH ** (level - 1) * (1 + STAR_STRENGTH * stars) * (1 + STAGE_BONUS * stage(state, key))
 
 def strength(state: dict) -> int:
     alone = sum(fight(state, key) for key in whole_team(state)) + (LEAD - 1) * fight(state, state["species"])
@@ -435,7 +454,7 @@ def can_advance(state: dict) -> bool:
     return needed is not None and strength(state) >= needed[0] and len(state["pets"]) >= needed[1]
 
 def advance(state: dict):
-    """Starts over at the next rank. Every pet stays, but back at level 1."""
+    """Starts over at the next rank. Every pet stays as grown up as it is, but back at level 1."""
     if goal(state) is None:
         raise ActionError("❌ This is the highest rank there is.")
     if not can_advance(state):
@@ -443,6 +462,7 @@ def advance(state: dict):
         raise ActionError(f"❌ That takes a team strength of {needed:,} and {pets} different pets.")
     if feeling(state) != "happy":
         raise ActionError("💧 The ritual only works while your main pet is happy. Take care of it first.")
+    state["grown"] = {key: grown for key in state["pets"] if (grown := stage(state, key))}
     for pet in state["pets"].values():
         pet[0] = 1
     state.update(rank=state["rank"] + 1, materials={}, bag_level=0, open=1, trip={"world": 1, "bag": 0, "egg": state["trip"]["egg"]})

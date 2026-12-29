@@ -41,8 +41,10 @@ def stars(state: dict, key: str) -> str:
 
 def power_text(state: dict, key: str) -> str:
     emoji, name, _ = rules.POWERS[rules.POWER_OF[key]]
-    owned = state["pets"].get(key, (1, 0))
-    return f"{emoji} {name} +{rules.power_amount(key, owned[1]):.0%}"
+    return f"{emoji} {name} +{rules.power_amount(state, key):.0%}"
+
+def level_text(state: dict, key: str) -> str:
+    return f"level {state['pets'][key][0]} {rules.STAGES[rules.stage(state, key)][0]}"
 
 def special_text(key: str) -> str:
     title, power, amount, test = rules.SPECIALS[key]
@@ -79,7 +81,7 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
         f"-# {rules.rate(state) * rules.speed_boost(state):,.0f} an hour · {note}{boosts_text(state)}"
     ))
     card.add_item(ui.TextDisplay("\n".join(
-        f"{icon(key)} **{CREATURES[key].name}** · level {state['pets'][key][0]} {stars(state, key)} · {power_text(state, key)}" for key in rules.whole_team(state)
+        f"{icon(key)} **{CREATURES[key].name}** · {level_text(state, key)} {stars(state, key)} · {power_text(state, key)}" for key in rules.whole_team(state)
     )))
     card.add_item(ui.Separator())
 
@@ -127,8 +129,8 @@ def build_card(state: dict, owner_id: int) -> discord.ui.LayoutView:
     return view
 
 async def draw(state: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
-    team = tuple((key, state["pets"][key][2]) for key in rules.whole_team(state))
-    picture = await asyncio.to_thread(team_picture, state["trip"]["world"], team, pets.stage(state), rules.feeling(state), state["hat"])
+    team = tuple((key, state["pets"][key][2], rules.stage(state, key)) for key in rules.whole_team(state))
+    picture = await asyncio.to_thread(team_picture, state["trip"]["world"], team, rules.feeling(state), state["hat"])
     return build_card(state, owner_id), discord.File(io.BytesIO(picture), "team.gif")
 
 async def press(interaction: discord.Interaction, owner_id: int, action: str, arg: str = ""):
@@ -275,7 +277,7 @@ class PetsView(SafeView):
             self.add_item(self.pets)
         if picked:
             level = state["pets"][picked][0]
-            for count in (1, 5):
+            for count in (1, 5, 10):
                 if level + count <= rules.MAX_LEVEL:
                     cost, have = rules.level_cost(state, picked, count), state["materials"].get(str(rules.home(picked)), 0)
                     self.button(f"+{count} level{'s' * (count > 1)} ({cost:,})", rules.WORLDS[rules.home(picked) - 1].emoji, discord.ButtonStyle.success,
@@ -300,7 +302,11 @@ class PetsView(SafeView):
         self.add_item(item)
 
     def level(self, state: dict, count: int) -> str:
-        return f"⬆️ **{CREATURES[self.picked].name}** is level {rules.level_up(state, self.picked, count)} now."
+        name, before = CREATURES[self.picked].name, rules.stage(state, self.picked)
+        told = f"⬆️ **{name}** is level {rules.level_up(state, self.picked, count)} now."
+        if (grown := rules.stage(state, self.picked)) > before:
+            told += f"\n🎉 **It grew up! {name} is {'an' if rules.STAGES[grown][0] == 'Adult' else 'a'} {rules.STAGES[grown][0]} now**, and its strength and power are bigger."
+        return told
 
     def join(self, state: dict) -> str:
         rules.join(state, self.picked)
@@ -322,19 +328,22 @@ class PetsView(SafeView):
             place = rules.WORLDS[rules.home(key) - 1]
             embed.title = f"{rules.RARITY[creature.rarity][3]} {creature.name}"
             about = [
-                f"Level {state['pets'][key][0]} {stars(state, key)} · ⚔️ {rules.fight(state, key):,.0f} strength",
+                f"{level_text(state, key).capitalize()} {stars(state, key)} · ⚔️ {rules.fight(state, key):,.0f} strength",
                 f"**{power_text(state, key)}** · {rules.POWERS[rules.POWER_OF[key]][2]}"
             ]
             if key in rules.SPECIALS:
                 about.append(special_text(key))
+            if (grown := rules.stage(state, key) + 1) < len(rules.STAGES):
+                name, needed = rules.STAGES[grown]
+                about.append(f"🌱 Grows into a **{name}** at level {needed}: a new look, more strength and a bigger power.")
             about.append(f"-# Lives in {place.name}. It needs {place.emoji} {place.material} to level up, and you have {state['materials'].get(str(rules.home(key)), 0):,}.")
-            picture = await asyncio.to_thread(pet_picture, key, state["pets"][key][2], pets.stage(state), "happy", None, "meadow")
+            picture = await asyncio.to_thread(pet_picture, key, state["pets"][key][2], rules.stage(state, key), "happy", None, "meadow")
             files.append(discord.File(io.BytesIO(picture), "pet.gif"))
             embed.set_image(url="attachment://pet.gif")
         else:
             embed.title = "🧭 Your team" if not self.world else f"{GROUPS[self.group][0]} {GROUPS[self.group][1]} · {rules.WORLDS[self.world - 1].name}"
             about = [
-                f"{rules.RARITY[CREATURES[key].rarity][3]} {icon(key)} **{CREATURES[key].name}** · level {state['pets'][key][0]} {stars(state, key)} · {power_text(state, key)}"
+                f"{rules.RARITY[CREATURES[key].rarity][3]} {icon(key)} **{CREATURES[key].name}** · {level_text(state, key)} {stars(state, key)} · {power_text(state, key)}"
                 if key in state["pets"] else f"{rules.RARITY[CREATURES[key].rarity][3]} ❔ *Not found yet*" for key in self.keys
             ]
             if not self.world:
@@ -484,7 +493,7 @@ class AdventureCog(commands.Cog):
         bigger = f" One more pet can go along: {rules.TEAM_SIZES[rank]} in total." if rank in rules.TEAM_SIZES else ""
         prize = " You also get something new for your main pet to wear or a new place for it to live." if rank in rules.REWARDS else ""
         await interaction.response.send_message(
-            f"⭐ **Start over as {rules.RANKS[rank]}?**\n**You lose** your materials, backpack upgrades, worlds and every pet's levels.\n**You keep** every pet, their stars, your coins, crates, boosters, hats and scenes.\n"
+            f"⭐ **Start over as {rules.RANKS[rank]}?**\n**You lose** your materials, backpack upgrades, worlds and every pet's levels.\n**You keep** every pet, how grown up it is, their stars, your coins, crates, boosters, hats and scenes.\n"
             f"**You get** {rules.RANK_SPEED:.0%} more speed and room in the backpack, {rules.RANK_COINS:.0%} more coins, all of it forever, {rules.ADVANCE_COINS * rank:,} 🪙 and a 🎁 Golden crate.{bigger}{prize}\n-# {state['name']} has to be happy for this.",
             view=AdvanceView(self), ephemeral=True
         )

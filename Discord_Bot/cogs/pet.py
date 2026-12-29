@@ -30,8 +30,8 @@ OLD_CARD = "🥚 This card is from an older version. Use `/pet` to hatch or see 
 
 # need -> (emoji, hours from full to empty, color of its bar)
 NEEDS = {"food": ("🍖", 48, 3), "fun": ("🎾", 72, 1), "clean": ("🫧", 96, 0)}
-# XP needed for each stage
-STAGES = (("Baby", 0), ("Kid", 150), ("Teen", 600), ("Adult", 1500), ("Legend", 4000))
+# XP from being taken care of -> how good friends it is with everyone. How grown up a pet is depends on its level: see STAGES in cogs/pet_adventure.py
+FRIENDSHIP = (("New friend", 0), ("Friend", 150), ("Good friend", 600), ("Best friend", 1500), ("Soulmate", 4000))
 FULL = 95           # A need this high can't be helped any further
 HAPPY_BONUS = 1.25  # Its owner earns this much more while the pet is happy
 
@@ -75,8 +75,8 @@ def catch_up(pet: dict, now: int):
 
 mood = pet_adventure.feeling
 
-def stage(pet: dict) -> int:
-    return max(index for index, (_, xp) in enumerate(STAGES) if pet["xp"] >= xp)
+def friendship(pet: dict) -> int:
+    return max(index for index, (_, xp) in enumerate(FRIENDSHIP) if pet["xp"] >= xp)
 
 def with_bonus(pet: dict, coins: int) -> int:
     """What someone earns, counting how the pet feels and their rank. Call catch_up() first."""
@@ -94,14 +94,14 @@ def raise_need(pet: dict, need: str, points: float) -> float:
     return pet["needs"][need] - before
 
 def add_xp(pet: dict, user_id: int, xp: float) -> str | None:
-    """Thanks the helper too. Returns the name of the new stage if it grew."""
-    before = stage(pet)
+    """Thanks the helper too. Returns the name of the new friendship if it grew."""
+    before = friendship(pet)
     pet["xp"] += round(xp)
     pet["helpers"][str(user_id)] = pet["helpers"].get(str(user_id), 0) + round(xp)
-    return STAGES[stage(pet)][0] if stage(pet) > before else None
+    return FRIENDSHIP[friendship(pet)][0] if friendship(pet) > before else None
 
 def care(pet: dict, wallet: dict, user_id: int, action: str, now: int, mine: bool = True) -> tuple[str, str | None]:
-    """Feeds, plays with or washes a pet, also a friend's. Returns (what happened, the new stage if it grew)."""
+    """Feeds, plays with or washes a pet, also a friend's. Returns (what happened, the new friendship if it grew)."""
     need, points, price, story = CARE[action]
     catch_up(pet, now)
     if action == "play":
@@ -130,19 +130,25 @@ def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
     """The pet's message, except for its picture. Call catch_up() first."""
     # Imported here because polls loads after this file, and only its final copy knows the bar images
     from cogs.polls import draw_bar
-    ui, feeling, index = discord.ui, mood(pet), stage(pet)
+    ui, feeling, index = discord.ui, mood(pet), friendship(pet)
+    level, grown = pet["pets"][pet["species"]][0], pet_adventure.stage(pet, pet["species"])
     look = {"happy": discord.Color.green(), "okay": discord.Color.gold(), "sad": discord.Color.red()}[feeling]
     card = ui.Container(accent_color=look)
-    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# <@{owner_id}>'s pet · {STAGES[index][0]} · {CREATURES[pet['species']].name} · hatched <t:{pet['born']}:R>"))
+    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# <@{owner_id}>'s pet · {pet_adventure.STAGES[grown][0]} {CREATURES[pet['species']].name} · hatched <t:{pet['born']}:R>"))
     card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {CREATURES[pet['species']].name}, feeling {feeling}")))
 
     lines = [f"{emoji} **{need.title()}** · {pet['needs'][need]:.0f}%\n{draw_bar(pet['needs'][need] / 100, color)}" for need, (emoji, _, color) in NEEDS.items()]
-    if index + 1 < len(STAGES):
-        name, goal = STAGES[index + 1]
-        start = STAGES[index][1]
-        lines.append(f"⭐ **{pet['xp']:,} / {goal:,} XP** until {name}\n{draw_bar((pet['xp'] - start) / (goal - start), 4)}")
+    if grown + 1 < len(pet_adventure.STAGES):
+        name, goal = pet_adventure.STAGES[grown + 1]
+        lines.append(f"⬆️ **Level {level}** · {name} at level {goal}\n{draw_bar(level / goal, 2)}")
     else:
-        lines.append(f"⭐ **{pet['xp']:,} XP** · fully grown")
+        lines.append(f"⬆️ **Level {level}** · fully grown")
+    title, start = FRIENDSHIP[index]
+    if index + 1 < len(FRIENDSHIP):
+        name, goal = FRIENDSHIP[index + 1]
+        lines.append(f"💞 **{title}** · {pet['xp']:,} of {goal:,} until {name}\n{draw_bar((pet['xp'] - start) / (goal - start), 4)}")
+    else:
+        lines.append(f"💞 **{title}** · {pet['xp']:,}")
     card.add_item(ui.TextDisplay("\n".join(lines)))
     card.add_item(ui.Separator())
 
@@ -170,7 +176,7 @@ def build_card(pet: dict, owner_id: int) -> discord.ui.LayoutView:
     return view
 
 async def draw(pet: dict, owner_id: int) -> tuple[discord.ui.LayoutView, discord.File]:
-    picture = await asyncio.to_thread(pet_picture, pet["species"], pet["pets"][pet["species"]][2], stage(pet), mood(pet), pet["hat"], pet["scene"])
+    picture = await asyncio.to_thread(pet_picture, pet["species"], pet["pets"][pet["species"]][2], pet_adventure.stage(pet, pet["species"]), mood(pet), pet["hat"], pet["scene"])
     return build_card(pet, owner_id), discord.File(io.BytesIO(picture), "pet.gif")
 
 class PetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverpet:(?P<action>[a-z]+)(?::(?P<owner>\d+))?"):
@@ -252,10 +258,10 @@ class PetCog(commands.Cog):
         if told:
             await interaction.followup.send(told, ephemeral=True)
         if grew:
-            await self.announce_growth(interaction, pet, grew)
+            await self.announce_friendship(interaction, pet, grew)
 
-    async def announce_growth(self, interaction: discord.Interaction, pet: dict, grew: str):
-        await interaction.followup.send(f"🎉 Thanks to {interaction.user.mention}, **{pet['name']}** grew up! It's a **{grew}** now.", allowed_mentions=NO_PINGS)
+    async def announce_friendship(self, interaction: discord.Interaction, pet: dict, grew: str):
+        await interaction.followup.send(f"💞 {interaction.user.mention} took such good care of **{pet['name']}** that its friendship grew: **{grew}**!", allowed_mentions=NO_PINGS)
 
     async def post(self, interaction: discord.Interaction, owner_id: int):
         pet = await self.bot.db.async_get_pet(owner_id)

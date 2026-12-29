@@ -34,16 +34,17 @@ QUESTS = {
     "hatch": ("🥚 Hatch {} eggs", 3, 25),
     "explore": ("🧭 Explore {} times", 6, 50),
     "care": ("🍖 Feed, wash or play with your main pet {} times", 3, 20),
-    "level": ("⬆️ Level up pets {} times", 5, 40),
+    "level": ("⬆️ Level up pets {} times", 15, 120),
     "rally": ("📣 Use the team boost {} times", 2, 10),
 }
 DAILY_COUNT, DAILY_REWARD, WEEKLY_REWARD = 3, 40, 300
 
 def fill_in(state: dict):
-    """Adds what a pet from an older version doesn't have yet."""
+    """Adds what a pet from an older version doesn't have yet, and brings it up to date."""
     fresh = {"explored": 0, "event": None, "rallied": 0, "boosts": {}, "boosters": {}, "crates": {}, "quests": {}, "bought": "", "gifts": ["", 0], "bets": ["", 0]}
     for key, value in fresh.items():
         state.setdefault(key, value)
+    rules.rescale(state)
 
 def today(now: int) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(now))
