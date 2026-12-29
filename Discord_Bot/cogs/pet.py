@@ -9,7 +9,8 @@ from discord import app_commands
 from discord.ext import commands
 from cogs import pet_den
 from cogs.live import ActionError
-from cogs.pet_art import SPECIES, pet_picture
+from cogs.pet_art import pet_picture
+from cogs.pet_creatures import CREATURES, EGGS
 from cogs.utils import SafeModal, clean_name, explain_error, respond
 
 log = logging.getLogger("bot.pet")
@@ -22,7 +23,7 @@ NO_PET = "🥚 This server has no pet yet. The server owner or a bot admin can h
 # A pet is a dict that is saved as JSON:
 # name, species, color, born (Unix time), xp, needs: {need: 0 to 100}, at (Unix time the needs were last counted),
 # hat (or None), scene, owned: [hats and scenes that were bought], played: {user ID: when they last played},
-# helpers: {user ID: XP they gave it}, forms: {species: color} of every kind it can turn into,
+# helpers: {user ID: XP they gave it}, species: a key of CREATURES, forms: {species: color} of every kind it can turn into,
 # den: the idle game (cogs/pet_den.py). The user IDs are text, because JSON has no number keys.
 
 # need -> (emoji, hours from full to empty, color of its bar)
@@ -44,8 +45,8 @@ FINDS = (5, 15)  # Coins someone finds while playing
 
 def new_pet(name: str, now: int, species: str = None) -> dict:
     """A surprise if no species is given."""
-    species = species or random.choice(list(SPECIES))
-    color = random.choice(SPECIES[species])
+    species = species or random.choice(EGGS)
+    color = random.choice(CREATURES[species].colors)
     return {
         "name": name, "species": species, "color": color, "forms": {species: color}, "den": pet_den.new_den(), "born": now, "xp": 0,
         "needs": {need: 60 for need in NEEDS}, "at": now, "hat": None, "scene": "meadow", "owned": ["meadow"], "played": {}, "helpers": {}
@@ -83,12 +84,12 @@ def unlock(pet: dict, species: str) -> bool:
     """Lets the pet turn into another kind. Returns whether that is new."""
     if species in pet["forms"]:
         return False
-    pet["forms"][species] = random.choice(SPECIES[species])
+    pet["forms"][species] = random.choice(CREATURES[species].colors)
     return True
 
 def change_form(pet: dict, species: str):
     if species not in pet["forms"]:
-        raise ActionError("❌ That creature has to move into the den first.")
+        raise ActionError("❌ That creature has to be found in the den first.")
     pet["species"], pet["color"] = species, pet["forms"][species]
 
 def spend(wallet: dict, price: int):
@@ -138,8 +139,8 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
     ui, feeling, index = discord.ui, mood(pet), stage(pet)
     look = {"happy": discord.Color.green(), "okay": discord.Color.gold(), "sad": discord.Color.red()}[feeling]
     card = ui.Container(accent_color=look)
-    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# {STAGES[index][0]} {pet_den.CREATURES[pet['species']][0]} · hatched <t:{pet['born']}:R>"))
-    card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {pet_den.CREATURES[pet['species']][0]}, feeling {feeling}")))
+    card.add_item(ui.TextDisplay(f"## {pet['name']}\n-# {STAGES[index][0]} · {CREATURES[pet['species']].name} · hatched <t:{pet['born']}:R>"))
+    card.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://pet.gif", description=f"{pet['name']} the {CREATURES[pet['species']].name}, feeling {feeling}")))
 
     lines = [f"{emoji} **{need.title()}** · {pet['needs'][need]:.0f}%\n{draw_bar(pet['needs'][need] / 100, color)}" for need, (emoji, _, color) in NEEDS.items()]
     if index + 1 < len(STAGES):
@@ -205,10 +206,10 @@ class HatchModal(SafeModal, title="🥚 The egg is hatching!"):
         self.pet_name = discord.ui.TextInput(max_length=NAME_LENGTH, placeholder="Biscuit")
         self.species = discord.ui.Select(options=[
             discord.SelectOption(label="Surprise us", value="surprise", emoji="🎲", default=True),
-            *(discord.SelectOption(label=name, value=species) for species, (name, _, _) in pet_den.CREATURES.items())
+            *(discord.SelectOption(label=CREATURES[species].name, value=species) for species in EGGS)
         ])
         self.add_item(discord.ui.Label(text="What's its name?", component=self.pet_name))
-        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into the others once they move into its den.", component=self.species))
+        self.add_item(discord.ui.Label(text="What's inside?", description="It can turn into 200 others once you find them in its den.", component=self.species))
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.cog.hatch(interaction, self.pet_name.value, self.species.values[0] if self.species.values else "surprise")
@@ -270,7 +271,7 @@ class PetCog(commands.Cog):
             await interaction.response.send_message("❌ That name doesn't work. Use some letters or numbers.", ephemeral=True)
             return
         await interaction.response.defer()
-        if not await self.bot.hatch_pet(interaction.guild_id, new_pet(name, int(time.time()), species if species in SPECIES else None)):
+        if not await self.bot.hatch_pet(interaction.guild_id, new_pet(name, int(time.time()), species if species in EGGS else None)):
             await interaction.followup.send("❌ Someone else just hatched the egg. Use `/pet` to see it.", ephemeral=True)
             return
         await self.post(interaction, await self.bot.db.async_get_pet(interaction.guild_id))

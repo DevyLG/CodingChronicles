@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import time
 import discord
@@ -7,7 +8,8 @@ from discord.ext import commands
 from cogs import pet as pets
 from cogs import pet_den as rules
 from cogs.live import ActionError
-from cogs.pet_art import portrait
+from cogs.pet_art import pet_picture, portrait
+from cogs.pet_creatures import CREATURES, SETS, WORLDS
 from cogs.utils import SafeView, explain_error, respond
 
 log = logging.getLogger("bot.den")
@@ -15,16 +17,15 @@ log = logging.getLogger("bot.den")
 REDRAW_SECONDS = 1.5  # Pats count right away, but Discord would refuse a new drawing for each of them
 EMOJI_PREFIX = "den1_"
 NO_PINGS = discord.AllowedMentions.none()
-creature_emojis: dict[str, discord.Emoji] = {}  # Small pictures of the creatures. Stays empty until every one is uploaded
+creature_emojis: dict[str, discord.Emoji] = {}  # Small pictures of the creatures. Fills up while they are uploaded
 
 async def upload_creature_emojis(bot):
     """Finds the creatures' pictures on the bot's Discord application, and uploads any that are missing."""
     found = {emoji.name: emoji for emoji in await bot.fetch_application_emojis()}
-    for species in rules.CREATURES:
-        name = EMOJI_PREFIX + species
-        if name not in found:
-            found[name] = await bot.create_application_emoji(name=name, image=portrait(species))
-    creature_emojis.update({species: found[EMOJI_PREFIX + species] for species in rules.CREATURES})
+    creature_emojis.update({key: found[EMOJI_PREFIX + key] for key in CREATURES if EMOJI_PREFIX + key in found})
+    for key in CREATURES:
+        if key not in creature_emojis:
+            creature_emojis[key] = await bot.create_application_emoji(name=EMOJI_PREFIX + key, image=await asyncio.to_thread(portrait, key))
 
 def icon(species: str) -> str:
     return str(creature_emojis.get(species, "🐾"))
@@ -36,12 +37,12 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
     from cogs.polls import draw_bar  # See build_card() in cogs/pet.py
     ui, den, feeling = discord.ui, pet["den"], pets.mood(pet)
     card = ui.Container(accent_color=discord.Color.purple())
-    speed = {"happy": f"💛 {pet['name']} is happy, so everything is 50% faster", "okay": f"🙂 {pet['name']} is okay. A happy pet makes this 50% faster",
+    note = {"happy": f"💛 {pet['name']} is happy, so everything is 50% faster", "okay": f"🙂 {pet['name']} is okay. A happy pet makes this 50% faster",
              "sad": f"💧 {pet['name']} is sad, so everything is half as fast"}[feeling]
     text = ui.TextDisplay(
-        f"## 🔮 {pet['name']}'s den\n-# {rules.RANKS[den['rank']]}{f' · {rules.boost(den):,}× faster' if den['rank'] else ''}\n"
+        f"## 🔮 {pet['name']}'s den\n-# {rules.RANKS[den['rank']]} · {rules.boost(den):,.2f}× speed · 📖 {len(den['found'])} of {sum(map(len, SETS.values()))} found\n"
         f"# {rules.short(den['essence'])} essence\n"
-        f"**{rules.short(rules.speed(den, feeling))}** a second · **{rules.short(rules.pat_value(den, feeling))}** for each pat\n-# {speed}"
+        f"**{rules.short(rules.speed(den, feeling))}** a second · **{rules.short(rules.pat_value(den, feeling))}** for each pat\n-# {note}"
     )
     if emoji := creature_emojis.get(pet["species"]):
         card.add_item(ui.Section(text, accessory=ui.Thumbnail(emoji.url)))
@@ -49,37 +50,44 @@ def build_card(pet: dict) -> discord.ui.LayoutView:
         card.add_item(text)
     card.add_item(ui.Separator())
 
-    here = [
-        f"{icon(species)} **{count}** {name} · {rules.short(each * count * rules.boost(den) * rules.MOOD_SPEED[feeling])}/s"
-        for species, (name, _, each) in rules.CREATURES.items() if (count := den["creatures"].get(species))
-    ]
-    card.add_item(ui.TextDisplay("\n".join(here) or "Nobody lives here yet. Pat the pet to gather essence, then invite the first creature."))
-    needed = rules.goal(den)
-    if needed:
-        share = min(1, den["total"] / needed)
-        card.add_item(ui.TextDisplay(f"⭐ **{rules.short(den['total'])} / {rules.short(needed)}** until {rules.RANKS[den['rank'] + 1]}\n{draw_bar(share, 4)}"))
+    here = []
+    for tier in range(1, rules.TIERS + 1):
+        if living := [key for key in den["creatures"] if CREATURES[key].tier == tier]:
+            fastest = sorted(living, key=rules.each, reverse=True)[:4]
+            speed = sum(rules.each(key) * den["creatures"][key] for key in living) * rules.boost(den) * rules.MOOD_SPEED[feeling]
+            here.append(f"{''.join(map(icon, fastest))} **{rules.living(den, tier)}** in tier {tier} · {rules.short(speed)}/s")
+    card.add_item(ui.TextDisplay("\n".join(here) or "Nobody lives here yet. Pat the pet to gather essence, then call the first creature."))
+    if needed := rules.goal(den):
+        essence, finds = needed
+        card.add_item(ui.TextDisplay(
+            f"⭐ **Next: {rules.RANKS[den['rank'] + 1]}**\n{draw_bar(min(1, den['total'] / essence), 4)}\n-# {rules.short(den['total'])} of {rules.short(essence)} gathered\n"
+            f"{draw_bar(min(1, len(den['found']) / finds), 1)}\n-# {len(den['found'])} of {finds} different creatures found"
+        ))
     if den["pats"]:
         best = sorted(den["pats"].items(), key=lambda item: -item[1])[:3]
         card.add_item(ui.TextDisplay("-# Most pats: " + " · ".join(f"<@{user_id}> {count:,}" for user_id, count in best)))
 
-    options = []
-    for species in rules.known(den):
-        name, _, each = rules.CREATURES[species]
-        new = " · New form for the pet" if species not in pet["forms"] else ""
-        for count in (1, 10):
-            cost = rules.price(den, species, count)
-            if count == 1 or den["essence"] >= cost:
+    for count in (1, 10):
+        options = []
+        for tier in range(rules.known_tiers(den), 0, -1):
+            cost = rules.price(den, tier, count)
+            if count > 1 and den["essence"] < cost:
+                continue
+            for world, (emoji, name) in WORLDS.items():
+                got = len(set(SETS[world, tier]) & set(den["found"]))
                 options.append(discord.SelectOption(
-                    label=f"{name} ×{count}" if count > 1 else name, value=f"{species}:{count}", emoji=creature_emojis.get(species),
-                    description=f"{'✅' if den['essence'] >= cost else '🔒'} {rules.short(cost)} essence · {rules.short(each * count * rules.boost(den))}/s{new}"
+                    label=f"{name} · tier {tier}", value=f"{world}:{tier}", emoji=emoji,
+                    description=f"{'✅' if den['essence'] >= cost else '🔒'} {rules.short(cost)} essence · {got} of 10 found"
                 ))
-    menu = ui.ActionRow()
-    menu.add_item(DenMenu(options))
-    card.add_item(menu)
+        if options:
+            menu = ui.ActionRow()
+            menu.add_item(DenMenu(count, options))
+            card.add_item(menu)
     row = ui.ActionRow()
     row.add_item(DenButton("pat", label="Pat", emoji="🖐️", style=discord.ButtonStyle.primary))
-    if needed and den["total"] >= needed:
+    if rules.can_advance(den):
         row.add_item(DenButton("advance", emoji="⭐", style=discord.ButtonStyle.success))
+    row.add_item(DenButton("creatures", emoji="📖"))
     row.add_item(DenButton("look", label="Refresh", emoji="🔄"))
     card.add_item(row)
     view = ui.LayoutView(timeout=None)
@@ -109,16 +117,17 @@ class DenButton(discord.ui.DynamicItem[discord.ui.Button], template=r"serverden:
     async def callback(self, interaction: discord.Interaction):
         await press(interaction, self.action)
 
-class DenMenu(discord.ui.DynamicItem[discord.ui.Select], template=r"serverdenmenu"):
-    def __init__(self, options: list[discord.SelectOption]):
-        super().__init__(discord.ui.Select(placeholder="Invite a creature...", options=options, custom_id="serverdenmenu"))
+class DenMenu(discord.ui.DynamicItem[discord.ui.Select], template=r"serverdenmenu:(?P<count>1|10)"):
+    def __init__(self, count: int, options: list[discord.SelectOption]):
+        super().__init__(discord.ui.Select(placeholder="Call a creature..." if count == 1 else "Call ten at once...", options=options, custom_id=f"serverdenmenu:{count}"))
+        self.count = count
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match):
-        return cls(item.options)
+        return cls(int(match["count"]), item.options)
 
     async def callback(self, interaction: discord.Interaction):
-        await press(interaction, "invite", interaction.data["values"][0])
+        await press(interaction, "call", f"{interaction.data['values'][0]}:{self.count}")
 
 class AdvanceView(SafeView):
     """Asks first, because advancing sends every creature away."""
@@ -134,6 +143,63 @@ class AdvanceView(SafeView):
         except ActionError as e:
             text = str(e)
         await interaction.edit_original_response(content=text, view=None)
+
+class CreaturesView(SafeView):
+    """The private collection: what was found in each set, and the button to turn the pet into one."""
+    def __init__(self, cog: "DenCog", pet: dict, world: str, tier: int, picked: str = None):
+        super().__init__(timeout=600)
+        self.cog, self.pet, self.world, self.tier, self.picked = cog, pet, world, tier, picked
+        found = set(pet["den"]["found"])
+        self.found = [key for key in SETS[world, tier] if key in found]
+        self.sets = discord.ui.Select(options=[
+            discord.SelectOption(label=f"{WORLDS[w][1]} · tier {t}", value=f"{w}:{t}", emoji=WORLDS[w][0], default=(w, t) == (world, tier), description=f"{len(found & set(keys))} of 10 found")
+            for (w, t), keys in SETS.items()
+        ])
+        self.sets.callback = self.pick_set
+        self.add_item(self.sets)
+        self.creatures = discord.ui.Select(placeholder="Look at one...", options=[
+            discord.SelectOption(label=CREATURES[key].name, value=key, emoji=creature_emojis.get(key), default=key == picked) for key in self.found
+        ])
+        self.creatures.callback = self.pick_creature
+        if self.found:
+            self.add_item(self.creatures)
+        if picked:
+            button = discord.ui.Button(label=f"Turn {pet['name']} into it", emoji="✨", style=discord.ButtonStyle.success, disabled=pet["species"] == picked)
+            button.callback = self.transform
+            self.add_item(button)
+
+    async def message(self, note: str = "") -> dict:
+        emoji, name = WORLDS[self.world]
+        lines = []
+        for key in SETS[self.world, self.tier]:
+            creature = CREATURES[key]
+            dot = rules.RARITY[creature.rarity][2]
+            lines.append(f"{dot} {icon(key)} **{creature.name}** · {rules.short(rules.each(key))}/s" if key in self.found else f"{dot} ❔ *Not found yet*")
+        embed = discord.Embed(title=f"{emoji} {name} · tier {self.tier}", color=discord.Color.purple(), description=f"{note}\n\n{chr(10).join(lines)}".strip())
+        embed.set_footer(text=f"⚪ common  🔵 rare  🟡 legendary · A full set makes the den {rules.SET_SPEED:.0%} faster forever")
+        files = []
+        if self.picked:
+            pet = self.pet
+            color = pet["forms"].get(self.picked, CREATURES[self.picked].colors[0])
+            picture = await asyncio.to_thread(pet_picture, self.picked, color, pets.stage(pet), "happy", None, pet["scene"])
+            files.append(discord.File(io.BytesIO(picture), "creature.gif"))
+            embed.set_image(url="attachment://creature.gif")
+        return {"embed": embed, "view": self, "attachments": files}
+
+    async def pick_set(self, interaction: discord.Interaction):
+        world, tier = self.sets.values[0].split(":")
+        await interaction.response.defer()
+        await self.cog.show_creatures(interaction, world, int(tier))
+
+    async def pick_creature(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await self.cog.show_creatures(interaction, self.world, self.tier, self.creatures.values[0])
+
+    async def transform(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await self.cog.change(interaction, lambda pet: pets.change_form(pet, self.picked))
+        note = f"✨ {self.pet['name']} turned into **{CREATURES[self.picked].name}**! Press Refresh on its card to see it."
+        await self.cog.show_creatures(interaction, self.world, self.tier, self.picked, note)
 
 class DenCog(commands.Cog):
     def __init__(self, bot):
@@ -153,7 +219,7 @@ class DenCog(commands.Cog):
             await self.bot.wait_until_ready()
             await upload_creature_emojis(self.bot)
         except Exception:
-            log.exception("Could not prepare the creatures' pictures; the den uses paw prints until the next restart")
+            log.exception("Could not prepare the creatures' pictures; the den uses paw prints for the rest until the next restart")
 
     async def current(self, guild_id: int) -> dict:
         pet = await self.bot.db.async_get_pet(guild_id)
@@ -172,34 +238,59 @@ class DenCog(commands.Cog):
             raise ActionError(pets.NO_PET)
         if action == "advance":
             pet = await self.current(interaction.guild_id)
-            if (rules.goal(pet["den"]) or float("inf")) > pet["den"]["total"]:
+            if not rules.can_advance(pet["den"]):
                 raise ActionError("🔄 Someone already advanced. Press Refresh to see it.")
             rank = pet["den"]["rank"] + 1
+            opens = f" Tier {rules.FIRST_TIERS + rank} opens." if rules.FIRST_TIERS + rank <= rules.TIERS else ""
+            prize = " The pet also gets something new to wear or a new place to live." if rank in rules.REWARDS else ""
             await interaction.response.send_message(
-                f"⭐ **Advance to {rules.RANKS[rank]}?**\nAll creatures leave and the essence is used up. From then on everything is {rules.RANK_SPEED}× as fast, "
-                f"and everyone earns {rules.RANK_COINS:.0%} more coins.\nEveryone who patted the pet gets {rules.ADVANCE_COINS} 🪙, and it keeps all its forms.",
+                f"⭐ **Advance to {rules.RANKS[rank]}?**\nAll creatures leave and the essence is used up, but you keep every creature you found. Everything gets {rules.RANK_SPEED}× as fast, "
+                f"and everyone earns {rules.RANK_COINS:.0%} more coins.{opens}\nEveryone who patted the pet gets {rules.ADVANCE_COINS * rank:,} 🪙.{prize}\n-# {pet['name']} has to be happy for this.",
                 view=AdvanceView(self), ephemeral=True
             )
+            return
+        if action == "creatures":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.show_creatures(interaction, "fog", 1)
             return
         await interaction.response.defer()
         if action == "pat":
             found = await self.change(interaction, lambda pet: rules.pat(pet["den"], pets.mood(pet), interaction.user.id))
             if found:
                 await interaction.followup.send(f"🌠 An omen! {interaction.user.mention} found **{rules.short(found)}** 🔮", allowed_mentions=NO_PINGS)
-        elif action == "invite":
-            await self.invite(interaction, *arg.split(":"))
+        elif action == "call":
+            await self.call(interaction, *arg.split(":"))
         await self.redraw(interaction)
 
-    async def invite(self, interaction: discord.Interaction, species: str, count: str):
+    async def call(self, interaction: discord.Interaction, world: str, tier: str, count: str):
+        tier, user_id = int(tier), interaction.user.id
+
         def work(pet):
-            rules.invite(pet["den"], species, int(count))
-            return pets.unlock(pet, species), pet["name"]
-        new, name = await self.change(interaction, work)
+            full = rules.is_full(pet["den"], world, tier)
+            came, new = rules.call(pet["den"], world, tier, int(count), user_id)
+            for key in new:
+                pets.unlock(pet, key)
+            return came, new, not full and rules.is_full(pet["den"], world, tier), [int(helper) for helper in pet["den"]["pats"]]
+        came, new, filled, helpers = await self.change(interaction, work)
+        db, guild_id = self.bot.db, interaction.guild_id
         if new:
+            coins = rules.FIND_COINS * tier * len(new)
+            await db.async_add_coins(guild_id, [user_id], coins)
+            names = "\n".join(f"{rules.RARITY[CREATURES[key].rarity][2]} {icon(key)} **{CREATURES[key].name}**" for key in new)
+            await interaction.followup.send(f"✨ {interaction.user.mention} found something new and got {coins:,} 🪙\n{names}", allowed_mentions=NO_PINGS)
+        else:
+            counts = {key: came.count(key) for key in came}
+            await interaction.followup.send("Moved in: " + ", ".join(f"{icon(key)} {CREATURES[key].name}{f' ×{n}' if n > 1 else ''}" for key, n in counts.items()), ephemeral=True)
+        if filled:
+            await db.async_add_coins(guild_id, {user_id, *helpers}, rules.SET_COINS * tier)
             await interaction.followup.send(
-                f"{icon(species)} {interaction.user.mention} invited the first **{rules.CREATURES[species][0]}**! {name} can turn into one now, in `/shop`.",
+                f"📖 **{WORLDS[world][1]}, tier {tier} is complete!** The den is {rules.SET_SPEED:.0%} faster forever, and everyone who helped got {rules.SET_COINS * tier:,} 🪙",
                 allowed_mentions=NO_PINGS
             )
+
+    async def show_creatures(self, interaction: discord.Interaction, world: str, tier: int, picked: str = None, note: str = ""):
+        view = CreaturesView(self, await self.current(interaction.guild_id), world, tier, picked)
+        await interaction.edit_original_response(**await view.message(note))
 
     async def redraw(self, interaction: discord.Interaction):
         """Shows the latest state. Clicks that come in while waiting are part of the same drawing."""
@@ -214,10 +305,17 @@ class DenCog(commands.Cog):
         await interaction.edit_original_response(view=build_card(await self.current(interaction.guild_id)), allowed_mentions=NO_PINGS)
 
     async def advance(self, interaction: discord.Interaction) -> str:
-        helpers, rank, name = await self.change(interaction, lambda pet: (rules.advance(pet["den"]), pet["den"]["rank"], pet["name"]))
-        await self.bot.db.async_add_coins(interaction.guild_id, helpers, rules.ADVANCE_COINS)
+        def work(pet):
+            helpers, rank = rules.advance(pet["den"], pets.mood(pet)), pet["den"]["rank"]
+            if (prize := rules.REWARDS.get(rank)) and prize not in pet["owned"]:
+                pet["owned"].append(prize)
+            return helpers, rank, pet["name"]
+        helpers, rank, name = await self.change(interaction, work)
+        coins = rules.ADVANCE_COINS * rank
+        await self.bot.db.async_add_coins(interaction.guild_id, helpers, coins)
+        prize = f"\n🎁 There's something new in `/shop` for {name}." if rank in rules.REWARDS else ""
         await interaction.followup.send(
-            f"⭐ **{name}'s den advanced to {rules.RANKS[rank]}!** Everything is {rules.RANK_SPEED}× as fast now, and everyone who helped got {rules.ADVANCE_COINS} 🪙",
+            f"⭐ **{name}'s den advanced to {rules.RANKS[rank]}!** Everything is {rules.RANK_SPEED}× as fast now, and everyone who helped got {coins:,} 🪙{prize}",
             allowed_mentions=NO_PINGS
         )
         return "✅ Done. Use `/den` to start again."
@@ -227,7 +325,7 @@ class DenCog(commands.Cog):
         await interaction.response.defer(thinking=True)
         await interaction.followup.send(view=build_card(await self.current(interaction.guild_id)), allowed_mentions=NO_PINGS)
 
-    @app_commands.command(name="den", description="An idle game: pat the pet, invite creatures and gather essence together, even while you're away.")
+    @app_commands.command(name="den", description="An idle game: pat the pet, find 200 creatures and gather essence, even while you're away.")
     @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
     async def den(self, interaction: discord.Interaction):

@@ -15,11 +15,12 @@ CHAT_COINS, CHAT_WAIT = 4, 60          # For a message, at most once in this man
 VOICE_COINS, VOICE_MINUTES = 8, 5      # For every few minutes in voice with someone else
 DAILY_COINS, STREAK_COINS, STREAK_MAX = 100, 10, 7
 DAILY_WAIT, STREAK_ENDS = 20 * 3600, 48 * 3600  # 20 hours, so the time of day can shift a little
-MAX_ROLES = 10  # Discord's menus fit 25 things, and the rest of the shop needs 13
+MAX_ROLES = 25  # What fits in one of Discord's menus
 NO_PINGS = discord.AllowedMentions.none()
 
 # --- The shop ---
 # Hats and scenes are bought once for the whole server, and their names match cogs/pet_art.py.
+# The ones without a price are earned by advancing the den: see REWARDS in cogs/pet_den.py.
 # key -> (emoji, name, price, what it does)
 TREATS = {
     "feast": ("🍗", "Feast", 50, "Fills its food all the way"),
@@ -32,6 +33,9 @@ HATS = {
     "headset": ("🎧", "Gaming headset", 500, "Hat"),
     "wizard": ("🧙", "Wizard hat", 750, "Hat"),
     "crown": ("👑", "Crown", 2000, "Hat"),
+    "tophat": ("🎩", "Magician's top hat", None, "Hat"),
+    "halo": ("😇", "Halo", None, "Hat"),
+    "eclipse": ("🌘", "Eclipse crown", None, "Hat"),
 }
 SCENES = {
     "meadow": ("🌼", "Meadow", 0, "Scene"),
@@ -39,8 +43,12 @@ SCENES = {
     "beach": ("🏝️", "Beach", 500, "Scene"),
     "night": ("🌙", "Starry night", 600, "Scene"),
     "space": ("🪐", "Outer space", 1500, "Scene"),
+    "fogpalace": ("🏛️", "Palace above the fog", None, "Scene"),
+    "shadowrealm": ("🌑", "Shadow realm", None, "Scene"),
+    "throne": ("⭐", "Throne of Sequence 0", None, "Scene"),
 }
 GOODS = TREATS | HATS | SCENES
+EARNED_AT = {key: pet_den.RANKS[rank] for rank, key in pet_den.REWARDS.items()}
 
 def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str, str | None]:
     """Buys a treat, or buys, puts on or takes off a hat or scene. Returns (what happened, the new stage if the pet grew)."""
@@ -57,6 +65,8 @@ def buy(pet: dict, wallet: dict, user_id: int, key: str, now: int) -> tuple[str,
         pet["hat"] = None
         return f"{emoji} {pet['name']} took off the {name.lower()}.", None
     if key not in pet["owned"]:
+        if price is None:
+            raise ActionError(f"🔒 The den has to reach {EARNED_AT[key]} for that.")
         pets.spend(wallet, price)
         pet["owned"].append(key)
     pet["hat" if key in HATS else "scene"] = key
@@ -87,20 +97,19 @@ class ShopView(SafeView):
         self.roles = {role: price for role_id, price in roles.items() if (role := guild.get_role(role_id))}
         self.owned_roles = owned_roles
         self.menu = discord.ui.Select(placeholder="What would you like?", options=[
-            *(discord.SelectOption(label=name, value=key, emoji=emoji, description=self.price_text(key), default=key == picked) for key, (emoji, name, _, _) in GOODS.items()),
-            *(discord.SelectOption(label=truncate(role.name, 100), value=str(role.id), emoji="🏷️", description=self.price_text(str(role.id)), default=str(role.id) == picked) for role in self.roles)
+            *(discord.SelectOption(label=name, value=key, emoji=emoji, description=self.price_text(key), default=key == picked) for key, (emoji, name, _, _) in GOODS.items())
         ])
         self.menu.callback = self.pick
         self.add_item(self.menu)
-        if len(pet["forms"]) > 1:
-            self.forms = discord.ui.Select(placeholder="Which creature should it be?", row=2, options=[
-                discord.SelectOption(label=pet_den.CREATURES[species][0], value=species, default=species == pet["species"]) for species in pet["forms"]
-            ])
-            self.forms.callback = self.transform
-            self.add_item(self.forms)
+        self.role_menu = discord.ui.Select(placeholder="Or a role for you", options=[
+            discord.SelectOption(label=truncate(role.name, 100), value=str(role.id), emoji="🏷️", description=self.price_text(str(role.id)), default=str(role.id) == picked) for role in self.roles
+        ])
+        self.role_menu.callback = self.pick_role
+        if self.roles:
+            self.add_item(self.role_menu)
         if picked:
             label, allowed = self.offer(picked)
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.success, disabled=not allowed, row=1)
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.success, disabled=not allowed)
             button.callback = self.confirm
             self.add_item(button)
 
@@ -113,7 +122,9 @@ class ShopView(SafeView):
         _, _, price, what = GOODS[key]
         if key in (self.pet["hat"], self.pet["scene"]):
             return f"{what} · In use"
-        return f"{what} · Already bought" if key in self.pet["owned"] else f"{price:,} coins · {what}"
+        if price is None and key not in self.pet["owned"]:
+            return f"🔒 {what} · Earned at {EARNED_AT[key]}"
+        return f"{what} · Yours" if key in self.pet["owned"] else f"{price:,} coins · {what}"
 
     def offer(self, key: str) -> tuple[str, bool]:
         """The text on the button, and whether it can be pressed."""
@@ -127,31 +138,33 @@ class ShopView(SafeView):
             return "In use", False
         elif key in self.pet["owned"]:
             return "Use it", True
+        elif key in EARNED_AT:
+            return f"Earned at {EARNED_AT[key]}", False
         else:
             price = GOODS[key][2]
         return (f"Buy for {price:,}", True) if self.coins >= price else (f"You need {price - self.coins:,} more", False)
 
     def embed(self, note: str = None) -> discord.Embed:
         def lines(goods):
-            return "\n".join(f"{emoji} **{name}** · {'✅' if key in self.pet['owned'] else f'{price:,} 🪙'}" for key, (emoji, name, price, _) in goods.items())
+            def cost(key, price):
+                return "✅" if key in self.pet["owned"] else f"🔒 {EARNED_AT[key]}" if price is None else f"{price:,} 🪙"
+            return "\n".join(f"{emoji} **{name}** · {cost(key, price)}" for key, (emoji, name, price, _) in goods.items())
         embed = discord.Embed(title=f"🛍️ {self.pet['name']}'s shop", color=discord.Color.gold(), description=f"{note + chr(10) * 2 if note else ''}You have **{self.coins:,}** 🪙")
         embed.add_field(name="Treats", value="\n".join(f"{emoji} **{name}** · {price:,} 🪙\n-# {what}" for emoji, name, price, what in TREATS.values()), inline=False)
         embed.add_field(name="Hats", value=lines(HATS))
         embed.add_field(name="Scenes", value=lines(SCENES))
         if self.roles:
             embed.add_field(name="Roles for you", value=truncate("\n".join(f"{role.mention} · {'✅' if role.id in self.owned_roles else f'{price:,} 🪙'}" for role, price in self.roles.items()), 1024), inline=False)
-        embed.set_footer(text="Hats and scenes are for the whole server. Anyone can switch them. New creatures come from /den.")
+        embed.set_footer(text="Hats and scenes are for the whole server. Anyone can switch them. The ones with a lock are earned in /den.")
         return embed
 
     async def pick(self, interaction: discord.Interaction):
         await interaction.response.defer()
         await self.cog.show_shop(interaction, picked=self.menu.values[0])
 
-    async def transform(self, interaction: discord.Interaction):
+    async def pick_role(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        species = self.forms.values[0]
-        await self.cog.bot.db.async_visit_pet(interaction.guild_id, interaction.user.id, lambda pet, wallet: pets.change_form(pet, species))
-        await self.cog.show_shop(interaction, note=f"✨ {self.pet['name']} turned into a {pet_den.CREATURES[species][0]}!\n-# Press Refresh on its card to see it.")
+        await self.cog.show_shop(interaction, picked=self.role_menu.values[0])
 
     async def confirm(self, interaction: discord.Interaction):
         await interaction.response.defer()
